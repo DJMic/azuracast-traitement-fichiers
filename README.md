@@ -85,13 +85,13 @@ Valeurs fixes :
 Le plugin reprend `autocue.internal.implementation` de Liquidsoap (`src/libs/autocue.liq`) :
 
 1. FFmpeg mesure la sonie EBU R128 toutes les 100 ms (filtre `ebur128`, le même que celui de Liquidsoap), ainsi que la sonie intégrée du titre.
-2. **cue_in** : sur la dernière mesure silencieuse avant la première mesure au-dessus du seuil de début.
+2. **cue_in** : à l'endroit précis où le son dépasse le seuil de début, à 10 ms près. La mesure de Liquidsoap (fenêtres de 400 ms, une valeur toutes les 100 ms) indique seulement dans quelle fenêtre le son commence. Une seconde passe mesure donc le début du fichier par blocs de 10 ms, avec la même pondération EBU R128, et retient le premier bloc au-dessus du seuil.
 3. **cue_out** : après la dernière mesure au-dessus du seuil de fin, en partant de la fin.
 4. **cross_start_next** : après la dernière mesure au-dessus du seuil de fondu, avant le cue_out. `fade_out` = `cue_out − cross_start_next`. S'il dépasse le fondu maximal, le cue_out est avancé, comme le fait Liquidsoap.
 
 Différences voulues avec Liquidsoap :
 
-- **cue_in précis.** Liquidsoap recule de 0,1 s, ajoute un fondu d'entrée de 0,2 s et ignore les cue_in de 0,2 s ou moins. Ici, le cue_in tombe entre 0,1 et 0,2 s avant le début du son, et `fade_in` = 0. Les trois premières mesures de FFmpeg sont ignorées pour ce calcul : elles ne sont pas encore valables, car leur fenêtre de 400 ms n'est pas pleine. Un titre qui commence tout de suite garde donc un cue_in de 0.
+- **cue_in précis.** Liquidsoap recule de 0,1 s, ajoute un fondu d'entrée de 0,2 s et ignore les cue_in de 0,2 s ou moins. Ici, le cue_in tombe exactement là où le seuil est dépassé (à 10 ms près), même dans les 0,4 premières secondes, et `fade_in` = 0.
 - **Pas de détection des fins tenues** (« sustained endings »).
 - **Si aucun point de fondu n'est trouvé, il n'y a pas de fondu** (`fade_out` = 0). Liquidsoap ferait un fondu sur tout le titre et le couperait.
 

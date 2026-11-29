@@ -1,5 +1,10 @@
 # Changements
 
+## 1.2.0
+
+- **cue_in vraiment précis** : il est placé là où le son dépasse le seuil de début, à 10 ms près. Jusqu'ici, la mesure de Liquidsoap (fenêtres de 400 ms, une valeur toutes les 100 ms) plaçait le cue_in 0,1 à 0,2 s trop tôt, et à 0 pour tout son commençant dans les 0,4 premières secondes. Une seconde passe mesure maintenant le début du fichier par blocs de 10 ms (pondération EBU R128). Environ 0,05 s de calcul en plus par fichier.
+- Les fichiers déjà analysés ne sont pas recalculés automatiquement (le plugin ne remplace jamais une valeur existante).
+
 ## 1.1.0
 
 - Exclusion par **répertoires** au lieu des playlists : les fichiers des répertoires cochés, sous-répertoires compris, ne sont jamais analysés. L'onglet présente les répertoires des médias en arbre, avec leur nombre de fichiers et un filtre quand il y en a beaucoup. Un répertoire exclu qui n'existe plus est signalé.

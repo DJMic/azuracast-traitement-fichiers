@@ -13,8 +13,9 @@ use RuntimeException;
  * src/libs/autocue.liq), with the choices made for this plugin:
  *  - EBU R128 loudness measured by FFmpeg every 100 ms (same filter as Liquidsoap);
  *  - thresholds relative to the integrated loudness of the track;
- *  - precise cue_in: on the last silent measure before the music, without Liquidsoap's
- *    0.1 s margin, 0.2 s fade-in and "ignore super short cue in" rule (fade_in = 0);
+ *  - precise cue_in: where the sound crosses the threshold, to 10 ms (second pass on 10 ms
+ *    blocks), without Liquidsoap's 0.1 s margin, 0.2 s fade-in and "ignore super short cue in"
+ *    rule (fade_in = 0);
  *  - no "sustained ending" detection;
  *  - no fade at all when no crossfade point is found (Liquidsoap would fade over the whole
  *    track and keep only max_overlap seconds);
@@ -26,6 +27,21 @@ final class Analyzer
 
     /** Start time of the first 100 ms frame whose 400 ms loudness window is complete. */
     private const float FIRST_FULL_WINDOW = 0.29;
+
+    /** First pass: one value every 100 ms over a 400 ms window (EBU R128 momentary loudness). */
+    private const float FRAME = 0.1;
+    private const float WINDOW = 0.4;
+
+    /** Precise cue_in: 10 ms blocks, at 48 kHz (the rate of the K-weighting coefficients below). */
+    private const float BLOCK = 0.01;
+    private const int RATE = 48000;
+
+    /** Up to this point, the precise cue_in scans the file from its very beginning. */
+    private const float FULL_SCAN_LIMIT = 30.0;
+
+    /** K-weighting at 48 kHz (ITU-R BS.1770): b0, b1, b2, a1, a2 of each stage. */
+    private const array SHELF = [1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585];
+    private const array HIGH_PASS = [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621];
 
     private ?string $ffmpeg = null;
     private ?string $ffprobe = null;
@@ -55,6 +71,10 @@ final class Analyzer
         }
 
         $computed = self::compute(self::parseFrames($result['out']), $duration, $settings, $maxOverlap);
+        $precise = $this->preciseCueIn($file, $computed['first_loud'], $computed['cue_in_level']);
+        if ($precise !== null) {
+            $computed['cue_in'] = $precise;
+        }
 
         return [
             'values' => self::toValues($computed, $knownLength),
@@ -62,6 +82,95 @@ final class Analyzer
             'duration' => $duration,
             'cross_found' => $computed['cross_found'],
         ];
+    }
+
+    /**
+     * Precise cue_in: the start of the first 10 ms block whose loudness is above the threshold.
+     *
+     * The first pass (the same measure as Liquidsoap: 400 ms windows, one value every 100 ms) can
+     * only say that the sound starts somewhere within the window of the first loud frame: up to
+     * 0.4 s earlier. This second pass decodes the start of the file again (K-weighted, as EBU R128,
+     * at 48 kHz) and measures 10 ms blocks, from the beginning of the file (or 0.5 s before that
+     * window for a long silent intro) to the end of that window.
+     */
+    private function preciseCueIn(string $file, float $firstLoud, float $threshold): ?float
+    {
+        $end = $firstLoud + self::FRAME + 0.05;
+        $start = $firstLoud > self::FULL_SCAN_LIMIT ? $firstLoud - self::WINDOW - 0.5 : 0.0;
+
+        $channels = $this->channels($file);
+        $result = Shell::run([
+            ...$this->wrapper(),
+            $this->ffmpeg(),
+            '-nostdin', '-hide_banner', '-v', 'error', '-threads', '1',
+            '-i', $file,
+            '-map', '0:a:0', '-vn',
+            // Same time base as the first pass (sample count from the first decoded sample).
+            '-af', sprintf('asetpts=N/SR/TB,atrim=start=%.3F:end=%.3F,aresample=%d', $start, $end, self::RATE),
+            ...($channels > 2 ? ['-ac', '2'] : []),
+            '-f', 'f32le', '-acodec', 'pcm_f32le', '-',
+        ], self::FFMPEG_TIMEOUT);
+        if ($result['code'] !== 0 || $result['out'] === '') {
+            return null; // the first pass result is kept
+        }
+
+        $block = self::firstBlockAbove($result['out'], min($channels, 2), $threshold);
+
+        return $block === null ? null : round($start + $block, 2);
+    }
+
+    /**
+     * Start time (seconds, from the beginning of $pcm) of the first 10 ms block whose K-weighted
+     * loudness is above $threshold (LUFS), or null.
+     *
+     * @param string $pcm 32-bit float samples, interleaved, 48 kHz.
+     */
+    public static function firstBlockAbove(string $pcm, int $channels, float $threshold): ?float
+    {
+        $channels = max(1, $channels);
+        $blockFrames = (int)round(self::RATE * self::BLOCK);
+        $blockBytes = $blockFrames * $channels * 4;
+        // Mean square above which a block is "above the threshold" (BS.1770: L = -0.691 + 10 log10 z).
+        $limit = 10 ** (($threshold + 0.691) / 10);
+
+        // K-weighting filter state, one per channel: [x1, x2, y1, y2] for each of the two stages.
+        $state = array_fill(0, $channels, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        [$b0, $b1, $b2, $a1, $a2] = self::SHELF;
+        [$c0, $c1, $c2, $d1, $d2] = self::HIGH_PASS;
+
+        $length = strlen($pcm);
+        for ($offset = 0, $index = 0; $offset + $blockBytes <= $length; $offset += $blockBytes, $index++) {
+            $samples = array_values(unpack('g*', substr($pcm, $offset, $blockBytes)) ?: []);
+            $sum = array_fill(0, $channels, 0.0);
+            foreach ($samples as $i => $x) {
+                $ch = $i % $channels;
+                [$x1, $x2, $y1, $y2, $u1, $u2, $v1, $v2] = $state[$ch];
+                $y = $b0 * $x + $b1 * $x1 + $b2 * $x2 - $a1 * $y1 - $a2 * $y2;
+                $v = $c0 * $y + $c1 * $u1 + $c2 * $u2 - $d1 * $v1 - $d2 * $v2;
+                $state[$ch] = [$x, $x1, $y, $y1, $y, $u1, $v, $v1];
+                $sum[$ch] += $v * $v;
+            }
+            $z = 0.0;
+            foreach ($sum as $value) {
+                $z += $value / $blockFrames;
+            }
+            if ($z > $limit) {
+                return $index * self::BLOCK;
+            }
+        }
+
+        return null;
+    }
+
+    private function channels(string $file): int
+    {
+        $result = Shell::run([
+            $this->ffprobe(), '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=channels',
+            '-of', 'default=noprint_wrappers=1:nokey=1', $file,
+        ], 60);
+        $value = (int)trim($result['out']);
+
+        return $result['code'] === 0 && $value > 0 ? $value : 2;
     }
 
     /**
@@ -130,12 +239,14 @@ final class Analyzer
         $cueIn = 0.0;
         $lastTs = 0.0;
         $found = false;
+        $firstLoud = 0.0;
         foreach ($frames as $frame) {
             if ($frame['M'] === null || $frame['t'] < self::FIRST_FULL_WINDOW) {
                 continue;
             }
             if ($frame['M'] > $cueInThreshold) {
                 $cueIn = $lastTs;
+                $firstLoud = $frame['t'];
                 $found = true;
                 break;
             }
@@ -192,6 +303,10 @@ final class Analyzer
             'amplify' => Settings::TARGET_LUFS - $lufs,
             'lufs' => $lufs,
             'cross_found' => $crossFound,
+            // For the precise cue_in (second pass): the first 100 ms frame above the threshold,
+            // and the threshold itself in LUFS.
+            'first_loud' => $firstLoud,
+            'cue_in_level' => $cueInThreshold,
         ];
     }
 

@@ -127,12 +127,13 @@ check('blocage : délai passé', Processor::blockedIds($store->readState($config
 $settings = Settings::defaults();
 $analyzer = new Analyzer();
 
-// Precise cue_in, whatever the leading silence (the first 3 frames of FFmpeg are placeholders).
-foreach ([[0.0, 0.0], [0.15, 0.0], [0.5, 0.4], [1.0, 0.9], [2.0, 1.9]] as [$silence, $expected]) {
-    $file = noise("silence-$silence.mp3", $silence, 20);
+// Precise cue_in: where the sound crosses the threshold, to 10 ms, whatever the leading silence
+// (including within the first 0.4 s, and after a long silent intro).
+foreach ([[0.0, 0.0], [0.15, 0.15], [0.27, 0.27], [0.5, 0.5], [1.0, 1.0], [2.0, 2.0], [33.33, 33.33]] as [$silence, $expected]) {
+    $file = noise("silence-$silence.mp3", $silence, $silence > 30 ? 5 : 20);
     $result = $analyzer->analyse($file, $settings, 4.0, null);
-    near("cue_in précis après $silence s de silence", $result['values']['cue_in'], $expected, 0.11);
-    check("cue_in après $silence s : jamais après le début du son", $result['values']['cue_in'] <= max(0.0, $silence), true);
+    near("cue_in précis après $silence s de silence", $result['values']['cue_in'], $expected, 0.011);
+    check("cue_in après $silence s : jamais après le début du son", $result['values']['cue_in'] <= $silence + 0.005, true);
     check("fade_in = 0 ($silence s)", $result['values']['fade_in'], 0.0);
 }
 
@@ -145,6 +146,15 @@ $integrated = (float)end($m[1]);
 near('sonie mesurée = sonie intégrée EBU R128 de FFmpeg', $result['lufs'], $integrated, 0.15);
 check('amplify = -14 - sonie, arrondi à 0,1 dB', $result['values']['amplify'], round(-14.0 - $result['lufs'], 1));
 check('amplify : un chiffre après la virgule', round($result['values']['amplify'], 1) === $result['values']['amplify'], true);
+
+// Gradual start (3 s fade-in): cue_in where the fade crosses the threshold, not at the first sample.
+$fadeIn = $analyzer->analyse(noise('fade-in.flac', 1.0, 20, ',afade=t=in:d=3'), $settings, 4.0, null)['values']['cue_in'];
+check("début progressif : cue_in pendant la montée ($fadeIn s)", $fadeIn > 1.05 && $fadeIn < 2.0, true);
+
+// 10 ms blocks: a single loud block after silence.
+$pcm = str_repeat(pack('g', 0.0), 480 * 2 * 7) . str_repeat(pack('g2', 0.5, -0.5), 480) . str_repeat(pack('g', 0.0), 480 * 2 * 3);
+near('blocs de 10 ms : premier bloc fort à 0,07 s', (float)Analyzer::firstBlockAbove($pcm, 2, -30.0), 0.07, 0.0001);
+check('blocs de 10 ms : rien au-dessus du seuil', Analyzer::firstBlockAbove(str_repeat(pack('g', 0.0), 9600), 2, -30.0), null);
 
 // Fade-out: a long fade at the end, capped by the station's crossfade duration.
 $file = noise('fade.mp3', 0.0, 40, ',afade=t=out:st=28:d=12');
@@ -446,7 +456,7 @@ if ($pdo !== null) {
 
     $new = $metadata('MP3/new.mp3');
     check('valeurs écrites : les six champs', array_keys(array_filter($new, static fn($v) => $v !== null)), ['cue_in', 'cue_out', 'fade_in', 'fade_out', 'cross_start_next', 'amplify']);
-    near('cue_in précis (0,5 s de silence)', (float)$new['cue_in'], 0.4, 0.11);
+    near('cue_in précis (0,5 s de silence)', (float)$new['cue_in'], 0.5, 0.011);
     check('fade_out plafonné au fondu enchaîné de la station (4 s, même avec AutoCue activé)', (float)$new['fade_out'] <= 4.0, true);
     check('nombres JSON (pas de texte)', [is_string($new['cue_out']), is_string($new['amplify']), $new['amplify']], [false, false, $new['amplify']]);
     check('mtime inchangé (AzuraCast ne retraite pas le fichier)', (int)$sql->fetchAll('SELECT mtime FROM station_media WHERE id = ?', [$ids['MP3/new.mp3']])[0]['mtime'], $now - 120);
