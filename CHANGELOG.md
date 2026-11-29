@@ -1,5 +1,10 @@
 # Changements
 
+## 1.3.0
+
+- Toutes les valeurs sont enregistrées avec **un seul chiffre après la virgule**, comme `amplify`, arrondies pour ne jamais couper de son : `cue_in` vers le bas (au plus 0,09 s de silence gardé avant la musique), `cue_out` vers le haut (vers le bas s'il dépasserait la durée connue d'AzuraCast), `fade_out` vers le bas, et `cross_start_next` = `cue_out − fade_out`.
+- La mesure du cue_in reste faite à 10 ms près.
+
 ## 1.2.0
 
 - **cue_in vraiment précis** : il est placé là où le son dépasse le seuil de début, à 10 ms près. Jusqu'ici, la mesure de Liquidsoap (fenêtres de 400 ms, une valeur toutes les 100 ms) plaçait le cue_in 0,1 à 0,2 s trop tôt, et à 0 pour tout son commençant dans les 0,4 premières secondes. Une seconde passe mesure maintenant le début du fichier par blocs de 10 ms (pondération EBU R128). Environ 0,05 s de calcul en plus par fichier.

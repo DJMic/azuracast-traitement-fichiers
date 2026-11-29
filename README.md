@@ -89,9 +89,15 @@ Le plugin reprend `autocue.internal.implementation` de Liquidsoap (`src/libs/aut
 3. **cue_out** : après la dernière mesure au-dessus du seuil de fin, en partant de la fin.
 4. **cross_start_next** : après la dernière mesure au-dessus du seuil de fondu, avant le cue_out. `fade_out` = `cue_out − cross_start_next`. S'il dépasse le fondu maximal, le cue_out est avancé, comme le fait Liquidsoap.
 
+Toutes les valeurs sont enregistrées avec **un chiffre après la virgule**, arrondies pour ne jamais couper de son :
+
+- `cue_in` vers le bas : 0,37 devient 0,3, ce qui laisse au plus 0,09 s de silence avant la musique ;
+- `cue_out` vers le haut, sauf s'il dépasserait la durée du fichier connue d'AzuraCast (qui ignorerait alors le cue_out) : il est alors arrondi vers le bas ;
+- `fade_out` vers le bas, pour ne jamais dépasser le fondu maximal, et `cross_start_next` = `cue_out − fade_out`.
+
 Différences voulues avec Liquidsoap :
 
-- **cue_in précis.** Liquidsoap recule de 0,1 s, ajoute un fondu d'entrée de 0,2 s et ignore les cue_in de 0,2 s ou moins. Ici, le cue_in tombe exactement là où le seuil est dépassé (à 10 ms près), même dans les 0,4 premières secondes, et `fade_in` = 0.
+- **cue_in précis.** Liquidsoap recule de 0,1 s, ajoute un fondu d'entrée de 0,2 s et ignore les cue_in de 0,2 s ou moins. Ici, le cue_in est mesuré là où le seuil est dépassé (à 10 ms près, puis arrondi au dixième vers le bas), même dans les 0,4 premières secondes, et `fade_in` = 0.
 - **Pas de détection des fins tenues** (« sustained endings »).
 - **Si aucun point de fondu n'est trouvé, il n'y a pas de fondu** (`fade_out` = 0). Liquidsoap ferait un fondu sur tout le titre et le couperait.
 

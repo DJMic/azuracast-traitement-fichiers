@@ -19,7 +19,8 @@ use RuntimeException;
  *  - no "sustained ending" detection;
  *  - no fade at all when no crossfade point is found (Liquidsoap would fade over the whole
  *    track and keep only max_overlap seconds);
- *  - amplify = -14 LUFS - integrated loudness, rounded to 0.1 dB.
+ *  - amplify = -14 LUFS - integrated loudness, rounded to 0.1 dB;
+ *  - every value with one decimal (see toValues()).
  */
 final class Analyzer
 {
@@ -311,23 +312,33 @@ final class Analyzer
     }
 
     /**
-     * Values written in AzuraCast's custom cue points (StationMediaMetadata), rounded and made
-     * consistent with the duration AzuraCast knows (it ignores a cue_out beyond that duration).
+     * Values written in AzuraCast's custom cue points (StationMediaMetadata): one decimal, like
+     * "amplify", rounded so that no sound is ever cut:
+     *  - cue_in rounded down (0.37 -> 0.3: at most 0.09 s of silence kept before the sound);
+     *  - cue_out rounded up (keeps the end), but never beyond the duration AzuraCast knows, which
+     *    makes it ignore the cue_out: then rounded down;
+     *  - fade_out rounded down (never longer than the station's maximum), and
+     *    cross_start_next = cue_out - fade_out.
      *
      * @return array{cue_in: float, cue_out: float, fade_in: float, fade_out: float,
      *     cross_start_next: float, amplify: float}
      */
     public static function toValues(array $computed, ?float $knownLength): array
     {
-        $cueIn = round(max(0.0, $computed['cue_in']), 2);
+        $cueIn = self::down(max(0.0, $computed['cue_in']));
         $cueOut = $computed['cue_out'];
         $fadeOut = $computed['fade_out'];
-        if ($knownLength !== null && $knownLength > 0 && $cueOut > $knownLength) {
-            $fadeOut = max(0.0, $fadeOut - ($cueOut - $knownLength));
-            $cueOut = $knownLength;
+        $limit = $knownLength !== null && $knownLength > 0 ? $knownLength : null;
+        if ($limit !== null && $cueOut > $limit) {
+            $fadeOut = max(0.0, $fadeOut - ($cueOut - $limit));
+            $cueOut = $limit;
         }
-        $cueOut = round($cueOut, 2);
-        $fadeOut = round(min($fadeOut, max(0.0, $cueOut - $cueIn)), 2);
+        $rounded = self::up($cueOut);
+        if ($limit !== null && $rounded > $limit + 1e-9) {
+            $rounded = self::down($cueOut);
+        }
+        $cueOut = $rounded;
+        $fadeOut = min(self::down($fadeOut), self::down(max(0.0, $cueOut - $cueIn)));
         if ($cueOut - $cueIn < 1.0) {
             throw new RuntimeException('Moins d\'une seconde de son entre le début et la fin : valeurs non enregistrées.');
         }
@@ -337,9 +348,21 @@ final class Analyzer
             'cue_out' => $cueOut,
             'fade_in' => 0.0,
             'fade_out' => $fadeOut,
-            'cross_start_next' => round($cueOut - $fadeOut, 2),
+            'cross_start_next' => round($cueOut - $fadeOut, 1),
             'amplify' => round($computed['amplify'], 1),
         ];
+    }
+
+    /** Rounded down to 0.1 (the small margin absorbs binary errors: 0.3 stays 0.3). */
+    private static function down(float $value): float
+    {
+        return round(floor($value * 10 + 1e-6) / 10, 1);
+    }
+
+    /** Rounded up to 0.1. */
+    private static function up(float $value): float
+    {
+        return round(ceil($value * 10 - 1e-6) / 10, 1);
     }
 
     private function duration(string $file): ?float

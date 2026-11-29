@@ -224,7 +224,7 @@ final class MediaFinder
 
     private static function number(float $value): string
     {
-        $text = rtrim(rtrim(sprintf('%.2F', $value), '0'), '.');
+        $text = rtrim(rtrim(sprintf('%.1F', $value), '0'), '.');
 
         return $text === '-0' || $text === '' ? '0' : $text;
     }

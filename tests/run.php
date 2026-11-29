@@ -129,11 +129,13 @@ $analyzer = new Analyzer();
 
 // Precise cue_in: where the sound crosses the threshold, to 10 ms, whatever the leading silence
 // (including within the first 0.4 s, and after a long silent intro).
-foreach ([[0.0, 0.0], [0.15, 0.15], [0.27, 0.27], [0.5, 0.5], [1.0, 1.0], [2.0, 2.0], [33.33, 33.33]] as [$silence, $expected]) {
+// Written with one decimal, rounded down: never after the start of the sound.
+foreach ([[0.0, 0.0], [0.15, 0.1], [0.27, 0.2], [0.5, 0.5], [1.0, 1.0], [2.0, 2.0], [33.33, 33.3]] as [$silence, $expected]) {
     $file = noise("silence-$silence.mp3", $silence, $silence > 30 ? 5 : 20);
     $result = $analyzer->analyse($file, $settings, 4.0, null);
-    near("cue_in précis après $silence s de silence", $result['values']['cue_in'], $expected, 0.011);
-    check("cue_in après $silence s : jamais après le début du son", $result['values']['cue_in'] <= $silence + 0.005, true);
+    check("cue_in après $silence s de silence, arrondi vers le bas", $result['values']['cue_in'], $expected);
+    check("une seule décimale partout ($silence s)", array_filter($result['values'], static fn(float $v): bool => abs($v * 10 - round($v * 10)) > 1e-9), []);
+    check("cue_in après $silence s : jamais après le début du son, au plus 0,09 s avant", $result['values']['cue_in'] <= $silence + 0.005 && $silence - $result['values']['cue_in'] < 0.1, true);
     check("fade_in = 0 ($silence s)", $result['values']['fade_in'], 0.0);
 }
 
@@ -177,6 +179,12 @@ check('fin franche : cross_start_next ≤ cue_out', $v['cross_start_next'] <= $v
 $clamped = Analyzer::toValues(['cue_in' => 0.4, 'cue_out' => 200.6, 'fade_out' => 4.0, 'amplify' => -4.66], 200.0);
 check('cue_out ramené à la durée connue d\'AzuraCast', [$clamped['cue_out'], $clamped['fade_out'], $clamped['cross_start_next']], [200.0, 3.4, 196.6]);
 check('arrondis', [$clamped['cue_in'], $clamped['amplify']], [0.4, -4.7]);
+$rounded = Analyzer::toValues(['cue_in' => 0.37, 'cue_out' => 180.21, 'fade_out' => 3.98, 'amplify' => 2.04], 190.0);
+check('cue_in vers le bas, cue_out vers le haut, fondu vers le bas', [$rounded['cue_in'], $rounded['cue_out'], $rounded['fade_out'], $rounded['cross_start_next'], $rounded['amplify']], [0.3, 180.3, 3.9, 176.4, 2.0]);
+$exact = Analyzer::toValues(['cue_in' => 0.3, 'cue_out' => 180.2, 'fade_out' => 4.0, 'amplify' => 2.0], 190.0);
+check('valeurs déjà au dixième inchangées', [$exact['cue_in'], $exact['cue_out'], $exact['fade_out']], [0.3, 180.2, 4.0]);
+$atEnd = Analyzer::toValues(['cue_in' => 0.0, 'cue_out' => 200.6, 'fade_out' => 4.0, 'amplify' => 0.0], 200.03);
+check('cue_out jamais au-delà de la durée d\'AzuraCast (200,03 → 200,0)', [$atEnd['cue_out'], $atEnd['fade_out'], $atEnd['cross_start_next']], [200.0, 3.4, 196.6]);
 
 // Silence and unreadable files.
 throws('fichier silencieux refusé', fn() => $analyzer->analyse(ffmpeg('silent.mp3', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo:d=10'), $settings, 4.0, null), 'silencieux');
@@ -456,7 +464,7 @@ if ($pdo !== null) {
 
     $new = $metadata('MP3/new.mp3');
     check('valeurs écrites : les six champs', array_keys(array_filter($new, static fn($v) => $v !== null)), ['cue_in', 'cue_out', 'fade_in', 'fade_out', 'cross_start_next', 'amplify']);
-    near('cue_in précis (0,5 s de silence)', (float)$new['cue_in'], 0.5, 0.011);
+    check('cue_in précis (0,5 s de silence)', (float)$new['cue_in'], 0.5);
     check('fade_out plafonné au fondu enchaîné de la station (4 s, même avec AutoCue activé)', (float)$new['fade_out'] <= 4.0, true);
     check('nombres JSON (pas de texte)', [is_string($new['cue_out']), is_string($new['amplify']), $new['amplify']], [false, false, $new['amplify']]);
     check('mtime inchangé (AzuraCast ne retraite pas le fichier)', (int)$sql->fetchAll('SELECT mtime FROM station_media WHERE id = ?', [$ids['MP3/new.mp3']])[0]['mtime'], $now - 120);
