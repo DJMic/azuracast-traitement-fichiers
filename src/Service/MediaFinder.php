@@ -150,6 +150,151 @@ final class MediaFinder
         return $folders;
     }
 
+    /**
+     * Files to analyse for the end of the intro: no value (or an empty one) in the custom field
+     * "intro_end", between 60 s and 8 min, oldest first.
+     *
+     * @param int[] $skipIds Files left aside (failed recently, or no voice found).
+     *
+     * @return list<array{id: int, path: string, length: float, size: int, mtime: int, uploaded_at: int}>
+     */
+    public function introCandidates(
+        int $storageLocationId,
+        int $fieldId,
+        array $settings,
+        bool $existingToo,
+        int $now,
+        array $skipIds = [],
+        int $limit = 25
+    ): array {
+        [$where, $params] = $this->conditions($storageLocationId, $settings, $existingToo, $skipIds, $fieldId);
+        $where[] = 'sm.mtime <= ?';
+        $params[] = $now - self::SETTLE_DELAY;
+
+        return array_map(
+            static fn(array $row): array => [
+                'id' => (int)$row['id'],
+                'path' => (string)$row['path'],
+                'length' => (float)$row['length'],
+                'size' => (int)$row['size'],
+                'mtime' => (int)$row['mtime'],
+                'uploaded_at' => (int)$row['uploaded_at'],
+            ],
+            $this->sql->fetchAll(
+                'SELECT sm.id, sm.path, sm.length, sm.size, sm.mtime, sm.uploaded_at FROM station_media sm WHERE '
+                . implode(' AND ', $where) . ' ORDER BY sm.uploaded_at ASC, sm.id ASC LIMIT ' . max(1, $limit),
+                $params
+            )
+        );
+    }
+
+    public function countIntro(int $storageLocationId, int $fieldId, array $settings, bool $existingToo, array $skipIds = []): int
+    {
+        [$where, $params] = $this->conditions($storageLocationId, $settings, $existingToo, $skipIds, $fieldId);
+        $rows = $this->sql->fetchAll('SELECT COUNT(*) AS n FROM station_media sm WHERE ' . implode(' AND ', $where), $params);
+
+        return (int)($rows[0]['n'] ?? 0);
+    }
+
+    /**
+     * AzuraCast's custom field "intro_end" (shared by all stations), or null if it does not exist.
+     *
+     * @return ?array{id: int, name: string, auto_assign: ?string}
+     */
+    public function introField(): ?array
+    {
+        $rows = $this->sql->fetchAll(
+            'SELECT id, name, auto_assign FROM custom_field WHERE short_name = ? ORDER BY id ASC LIMIT 1',
+            [Settings::INTRO_FIELD]
+        );
+        if ($rows === []) {
+            return null;
+        }
+        $autoAssign = trim((string)($rows[0]['auto_assign'] ?? ''));
+
+        return [
+            'id' => (int)$rows[0]['id'],
+            'name' => (string)$rows[0]['name'],
+            'auto_assign' => $autoAssign === '' ? null : $autoAssign,
+        ];
+    }
+
+    /** Creates the custom field "intro_end" if it does not exist yet. */
+    public function createIntroField(): array
+    {
+        $this->sql->execute(
+            'INSERT INTO custom_field (name, short_name, auto_assign) SELECT ?, ?, NULL FROM DUAL'
+            . ' WHERE NOT EXISTS (SELECT 1 FROM custom_field WHERE short_name = ?)',
+            [Settings::INTRO_FIELD, Settings::INTRO_FIELD, Settings::INTRO_FIELD]
+        );
+
+        return $this->introField() ?? throw new \RuntimeException('Le champ « intro_end » n\'a pas pu être créé.');
+    }
+
+    /**
+     * Writes "intro_end" (text, one decimal: "14.7"), only if the field is still empty for that
+     * file and if AzuraCast has not processed the file again meanwhile (same mtime).
+     */
+    public function writeIntroEnd(int $mediaId, int $mtime, int $fieldId, float $value): bool
+    {
+        $text = self::number($value);
+        $this->sql->ensureConnected();
+
+        // An existing but empty value (field shown and left blank in AzuraCast).
+        $updated = $this->sql->execute(
+            'UPDATE station_media_custom_field f JOIN station_media sm ON sm.id = f.media_id'
+            . " SET f.field_value = ? WHERE f.media_id = ? AND f.field_id = ? AND sm.mtime = ?"
+            . " AND (f.field_value IS NULL OR f.field_value = '')",
+            [$text, $mediaId, $fieldId, $mtime]
+        );
+        if ($updated > 0) {
+            return true;
+        }
+
+        return $this->sql->execute(
+            'INSERT INTO station_media_custom_field (media_id, field_id, field_value)'
+            . ' SELECT sm.id, ?, ? FROM station_media sm WHERE sm.id = ? AND sm.mtime = ?'
+            . ' AND NOT EXISTS (SELECT 1 FROM station_media_custom_field f WHERE f.media_id = sm.id AND f.field_id = ?)',
+            [$fieldId, $text, $mediaId, $mtime, $fieldId]
+        ) === 1;
+    }
+
+    /** Current cue_in of a file (0 if none). */
+    public function cueIn(int $mediaId): float
+    {
+        $rows = $this->sql->fetchAll('SELECT extra_metadata FROM station_media WHERE id = ?', [$mediaId]);
+        $data = json_decode((string)($rows[0]['extra_metadata'] ?? ''), true);
+        $value = is_array($data) ? ($data['cue_in'] ?? null) : null;
+
+        return is_numeric($value) ? max(0.0, (float)$value) : 0.0;
+    }
+
+    /**
+     * Current state of some files for the intro: [id => [mtime, has intro_end]] (deleted files missing).
+     *
+     * @param int[] $ids
+     * @return array<string, array{mtime: int, filled: bool}>
+     */
+    public function introStatus(array $ids, int $fieldId): array
+    {
+        $list = self::intList($ids);
+        if ($list === '') {
+            return [];
+        }
+        $rows = $this->sql->fetchAll(
+            'SELECT sm.id, sm.mtime, (SELECT COUNT(*) FROM station_media_custom_field f WHERE f.media_id = sm.id'
+            . " AND f.field_id = ? AND f.field_value IS NOT NULL AND f.field_value <> '') AS filled"
+            . ' FROM station_media sm WHERE sm.id IN (' . $list . ')',
+            [$fieldId]
+        );
+        $status = [];
+        foreach ($rows as $row) {
+            $status[(string)$row['id']] = ['mtime' => (int)$row['mtime'], 'filled' => (int)$row['filled'] > 0];
+        }
+
+        return $status;
+    }
+
     /** True if none of the six custom cue values is set (raw JSON of station_media.extra_metadata). */
     public static function isEmpty(mixed $rawJson): bool
     {
@@ -171,19 +316,35 @@ final class MediaFinder
     }
 
     /** @return array{0: string[], 1: array} */
-    private function conditions(int $storageLocationId, array $settings, bool $existingToo, array $skipIds): array
-    {
-        $where = [
-            'sm.storage_location_id = ?',
-            'sm.length > 0',
-            'sm.length <= ?',
-            self::emptyCondition(),
-        ];
-        $params = [$storageLocationId, Settings::MAX_DURATION];
+    /**
+     * @param ?int $introFieldId Null: files without cue values. Otherwise: files without "intro_end"
+     *     (that custom field's ID), at least 60 s long.
+     */
+    private function conditions(
+        int $storageLocationId,
+        array $settings,
+        bool $existingToo,
+        array $skipIds,
+        ?int $introFieldId = null
+    ): array {
+        $where = ['sm.storage_location_id = ?', 'sm.length > ?', 'sm.length <= ?'];
+        $params = [$storageLocationId];
+        if ($introFieldId === null) {
+            $params[] = 0;
+            $where[] = self::emptyCondition();
+        } else {
+            $where[1] = 'sm.length >= ?';
+            $params[] = IntroDetector::MIN_DURATION;
+            $where[] = self::introEmptyCondition();
+        }
+        $params[] = Settings::MAX_DURATION;
+        if ($introFieldId !== null) {
+            $params[] = $introFieldId;
+        }
 
         if (!$existingToo) {
             $where[] = 'sm.uploaded_at >= ?';
-            $params[] = max(1, (int)$settings['activated_at']);
+            $params[] = max(1, (int)($introFieldId === null ? $settings['activated_at'] : $settings['intro_activated_at']));
         }
 
         $skip = self::intList($skipIds);
@@ -199,6 +360,13 @@ final class MediaFinder
         }
 
         return [$where, $params];
+    }
+
+    /** No non-empty "intro_end" for the file (the field's ID is the next parameter). */
+    private static function introEmptyCondition(): string
+    {
+        return 'NOT EXISTS (SELECT 1 FROM station_media_custom_field f WHERE f.media_id = sm.id'
+            . " AND f.field_id = ? AND f.field_value IS NOT NULL AND f.field_value <> '')";
     }
 
     private static function emptyCondition(): string

@@ -12,7 +12,8 @@ use RuntimeException;
  * (/var/azuracast/stations/<station>/config/), which survives AzuraCast and plugin updates:
  *  - traitement-fichiers.json        settings of the tab;
  *  - traitement-fichiers-etat.json   working state: files that could not be analysed
- *                                     (retried later) and the "existing files" pass.
+ *                                     (retried later), files without a voice, and the
+ *                                     "existing files" pass.
  */
 final class Store
 {
@@ -56,8 +57,30 @@ final class Store
 
     public static function stateWithDefaults(array $state): array
     {
+        $none = [];
+        foreach ((array)($state['intro_none'] ?? []) as $id => $mtime) {
+            if (ctype_digit((string)$id)) {
+                $none[(string)$id] = (int)$mtime;
+            }
+        }
+
+        return [
+            'backfill' => (bool)($state['backfill'] ?? false),
+            // Cue analysis that failed (retried later).
+            'failures' => self::failures($state['failures'] ?? []),
+            // Intro detection that failed (retried later).
+            'intro_failures' => self::failures($state['intro_failures'] ?? []),
+            // Files where no voice was found: intro_end left empty, not analysed again unless
+            // AzuraCast processes the file again (id => mtime).
+            'intro_none' => $none,
+        ];
+    }
+
+    /** @return array<string, array{mtime: int, count: int, next_at: int, error: string, path: string}> */
+    private static function failures(mixed $list): array
+    {
         $failures = [];
-        foreach ((array)($state['failures'] ?? []) as $id => $failure) {
+        foreach ((array)$list as $id => $failure) {
             if (!is_array($failure) || !ctype_digit((string)$id)) {
                 continue;
             }
@@ -70,10 +93,7 @@ final class Store
             ];
         }
 
-        return [
-            'backfill' => (bool)($state['backfill'] ?? false),
-            'failures' => $failures,
-        ];
+        return $failures;
     }
 
     /**

@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Plugin\AzuracastTraitementFichiers\Controller;
 
 use App\Entity\Station;
+use App\Enums\GlobalPermissions;
 use App\Http\Response;
 use App\Http\ServerRequest;
 use InvalidArgumentException;
+use Plugin\AzuracastTraitementFichiers\Service\IntroDetector;
 use Plugin\AzuracastTraitementFichiers\Service\Plugin;
 use Plugin\AzuracastTraitementFichiers\Service\Processor;
 use Plugin\AzuracastTraitementFichiers\Service\Settings;
@@ -48,7 +50,7 @@ final class PanelController
             return $this->json($response, [
                 'version' => Plugin::version(),
                 'csrf' => $request->getCsrf()->generate(self::CSRF_NAMESPACE),
-                ...$this->state($station),
+                ...$this->state($request, $station),
             ]);
         });
     }
@@ -65,7 +67,7 @@ final class PanelController
             return $this->json($response, [
                 'success' => true,
                 'message' => 'Réglages enregistrés.',
-                ...$this->state($station),
+                ...$this->state($request, $station),
             ]);
         });
     }
@@ -91,12 +93,41 @@ final class PanelController
                 'message' => $start
                     ? 'Analyse des fichiers existants lancée : elle avance chaque minute, en arrière-plan.'
                     : 'Analyse des fichiers existants arrêtée.',
-                ...$this->state($station),
+                ...$this->state($request, $station),
             ]);
         });
     }
 
-    private function state(Station $station): array
+    /** Creates AzuraCast's custom field "intro_end" (administrators of custom fields only). */
+    public function introFieldAction(ServerRequest $request, Response $response, array $params): ResponseInterface
+    {
+        return $this->guard($response, function () use ($request, $response): ResponseInterface {
+            $this->verifyCsrf($request);
+            if (!$this->canCreateField($request)) {
+                throw new InvalidArgumentException(
+                    'Seul un administrateur des champs personnalisés peut créer le champ « intro_end ».'
+                );
+            }
+            $this->processor->finder()->createIntroField();
+
+            return $this->json($response, [
+                'success' => true,
+                'message' => 'Champ personnalisé « intro_end » créé.',
+                ...$this->state($request, $request->getStation()),
+            ]);
+        });
+    }
+
+    private function canCreateField(ServerRequest $request): bool
+    {
+        try {
+            return $request->getAcl()->isAllowed(GlobalPermissions::CustomFields);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    private function state(ServerRequest $request, Station $station): array
     {
         $configDir = $station->getRadioConfigDir();
         $settings = $this->store->readSettings($configDir);
@@ -137,6 +168,29 @@ final class PanelController
                 : 0,
             'existing' => $finder->count($locationId, $settings, true, $blocked),
             'failed' => count($blocked),
+            'intro' => $this->introState($request, $settings, $state, $locationId),
+        ];
+    }
+
+    private function introState(ServerRequest $request, array $settings, array $state, int $locationId): array
+    {
+        $finder = $this->processor->finder();
+        $field = $finder->introField();
+        $skip = Processor::introSkipIds($state, time());
+        $failed = Processor::blockedIds($state, time(), 'intro_failures');
+
+        return [
+            'field' => $field,
+            'can_create_field' => $field === null && $this->canCreateField($request),
+            'margin_limits' => Settings::INTRO_MARGIN_LIMITS,
+            'min_duration' => IntroDetector::MIN_DURATION,
+            'analysed_seconds' => IntroDetector::ANALYSED_SECONDS,
+            'pending' => $field !== null && $settings['enabled'] && $settings['intro_enabled'] && $settings['intro_activated_at'] > 0
+                ? $finder->countIntro($locationId, $field['id'], $settings, false, $skip)
+                : 0,
+            'existing' => $field !== null ? $finder->countIntro($locationId, $field['id'], $settings, true, $skip) : 0,
+            'failed' => count($failed),
+            'none' => count($state['intro_none']),
         ];
     }
 

@@ -306,6 +306,53 @@ function mount(document, window, basePath) {
         });
     }
 
+    /** "Fin de l'intro" section: switch, margin, and the state of the custom field intro_end. */
+    function introSection(state, s) {
+        const intro = state.intro;
+        const field = intro.field;
+        const [min, max] = intro.margin_limits;
+        const fieldNotes = [];
+        if (!field) {
+            fieldNotes.push(h(document, "div", {class: "alert alert-warning"},
+                h(document, "p", {class: intro.can_create_field ? "mb-2" : "mb-0"},
+                    "Le champ personnalisé « intro_end » n'existe pas : la détection ne peut rien enregistrer. "
+                    + (intro.can_create_field ? "" : "Demandez à un administrateur de le créer (Administration › Champs personnalisés).")),
+                intro.can_create_field
+                    ? h(document, "button", {class: "btn btn-sm btn-outline-primary tf-create-field", type: "button", onclick: createField},
+                        "Créer le champ « intro_end »")
+                    : ""));
+        } else if (field.auto_assign) {
+            fieldNotes.push(h(document, "div", {class: "alert alert-danger"},
+                `Le champ « intro_end » est rempli automatiquement depuis le tag « ${field.auto_assign} » : AzuraCast efface `
+                + "sa valeur et la relit dans le fichier chaque fois qu'il le retraite, ce qui supprimerait les valeurs du plugin. "
+                + "Retirez l'attribution automatique (Administration › Champs personnalisés)."));
+        }
+
+        return h(document, "fieldset", {class: "mb-4"},
+            h(document, "legend", {class: "h5"}, "Fin de l'intro (intro_end)"),
+            ...fieldNotes,
+            h(document, "div", {class: "form-check form-switch mb-2"},
+                h(document, "input", {class: "form-check-input", type: "checkbox", role: "switch", id: "tf-intro_enabled",
+                    checked: s.intro_enabled, disabled: !field && !s.intro_enabled}),
+                h(document, "label", {class: "form-check-label", for: "tf-intro_enabled"},
+                    "Détecter la fin de l'intro et l'enregistrer dans le champ personnalisé « intro_end »")),
+            h(document, "p", {class: "form-text mt-0"},
+                `Le plugin cherche le début de la voix dans les ${formatNumber(intro.analysed_seconds)} premières secondes du fichier `
+                + "(depuis le début du fichier, pas depuis le cue_in) : voix au centre du mixage, dans la bande des fréquences "
+                + "de la voix, pendant au moins une seconde. intro_end = début de la voix − la marge, arrondi au dixième vers le bas, "
+                + "jamais avant le cue_in. Si aucune voix n'est trouvée, le champ reste vide. "
+                + `Les fichiers de moins de ${formatNumber(intro.min_duration)} secondes ne sont pas analysés. `
+                + "C'est une estimation : un instrument soliste au centre peut passer pour une voix."),
+            h(document, "div", {class: "row g-3"},
+                h(document, "div", {class: "col-md-4"},
+                    h(document, "label", {class: "form-label", for: "tf-intro_margin"}, "Marge avant la voix"),
+                    h(document, "div", {class: "input-group"},
+                        h(document, "input", {id: "tf-intro_margin", class: "form-control", type: "number", step: "0.1",
+                            min, max, value: s.intro_margin, inputmode: "decimal", required: true}),
+                        h(document, "span", {class: "input-group-text"}, "s")),
+                    h(document, "div", {class: "form-text"}, "Retirée du début de la voix, pour ne pas empiéter sur le chant. Par défaut : 0,8 s."))));
+    }
+
     function render() {
         const {pane, state} = current;
         const s = state.settings;
@@ -334,9 +381,9 @@ function mount(document, window, basePath) {
                 `Les médias de cette station sont partagés avec la station « ${state.owner.name} ». `
                 + "Ce sont les réglages de cette station-là qui s'appliquent aux fichiers.") : "",
             h(document, "p", {class: "text-muted"},
-                "Calcule une seule fois les points de cue et le gain des nouveaux fichiers, une fois qu'AzuraCast "
-                + "a fini de les traiter, et les enregistre dans leurs points de cue personnalisés. Un fichier qui a "
-                + "déjà une de ces valeurs (dans ses tags ou saisie à la main) n'est jamais modifié."),
+                "Calcule une seule fois les points de cue, le gain et la fin de l'intro des nouveaux fichiers, une "
+                + "fois qu'AzuraCast a fini de les traiter. Une valeur déjà présente (dans les tags ou saisie à la "
+                + "main) n'est jamais modifiée."),
             h(document, "div", {class: "form-check form-switch mb-4"},
                 h(document, "input", {class: "form-check-input", type: "checkbox", role: "switch", id: "tf-enabled", checked: s.enabled}),
                 h(document, "label", {class: "form-check-label", for: "tf-enabled"}, "Activer le traitement des fichiers"),
@@ -344,7 +391,11 @@ function mount(document, window, basePath) {
                     "Seuls les fichiers ajoutés après la première activation sont analysés automatiquement. "
                     + "Pour les autres, utilisez « Fichiers existants » plus bas.")),
             h(document, "fieldset", {class: "mb-4"},
-                h(document, "legend", {class: "h5"}, "Seuils"),
+                h(document, "legend", {class: "h5"}, "Points de cue et gain"),
+                h(document, "div", {class: "form-check form-switch mb-2"},
+                    h(document, "input", {class: "form-check-input", type: "checkbox", role: "switch", id: "tf-cue_enabled", checked: s.cue_enabled}),
+                    h(document, "label", {class: "form-check-label", for: "tf-cue_enabled"},
+                        "Calculer les points de cue et le gain (cue_in, cue_out, fade_in, fade_out, cross_start_next, amplify)")),
                 h(document, "p", {class: "form-text mt-0"},
                     "Comme dans l'AutoCue de Liquidsoap, les seuils sont relatifs à la sonie de chaque morceau : "
                     + "pour un titre à −9 LUFS, un seuil de −28 dB correspond à −37 dB."),
@@ -356,11 +407,12 @@ function mount(document, window, basePath) {
                     field("cross_threshold", "Seuil de fondu enchaîné (cross)",
                         "Le titre suivant démarre (cross_start_next) après la dernière mesure au-dessus de ce seuil. "
                         + "Par défaut : −5 dB."))),
+            introSection(state, s),
             h(document, "fieldset", {class: "mb-4"},
                 h(document, "legend", {class: "h5"}, "Répertoires exclus"),
                 h(document, "p", {class: "form-text mt-0"},
-                    "Les fichiers de ces répertoires, sous-répertoires compris, ne sont jamais analysés "
-                    + "(par exemple les jingles)."),
+                    "Les fichiers de ces répertoires, sous-répertoires compris, ne sont jamais analysés, "
+                    + "ni pour les points de cue ni pour l'intro (par exemple les jingles)."),
                 folderList),
             h(document, "ul", {class: "tf-facts small text-muted mb-4"},
                 h(document, "li", {}, `Gain (amplify) calculé pour une sonie de ${formatNumber(state.target_lufs)} LUFS, arrondi à 0,1 dB.`),
@@ -383,33 +435,53 @@ function mount(document, window, basePath) {
         const {pane, state} = current;
         const box = pane.querySelector(".tf-status");
         if (!box) return;
+        const s = state.settings;
+        const intro = state.intro;
+        const introOn = s.intro_enabled && !!intro.field;
+        const cueBefore = s.cue_enabled ? Math.max(0, state.existing - state.pending) : 0;
+        const introBefore = introOn ? Math.max(0, intro.existing - intro.pending) : 0;
         const lines = [];
-        const before = Math.max(0, state.existing - state.pending);
 
         if (state.backfill) {
+            const parts = [];
+            if (s.cue_enabled) parts.push(`${plural(state.existing, "fichier", "fichiers")} sans points de cue`);
+            if (introOn) parts.push(`${plural(intro.existing, "fichier", "fichiers")} sans intro_end`);
             lines.push(h(document, "p", {},
-                `Analyse en cours, en arrière-plan : ${plural(state.existing, "fichier restant", "fichiers restants")}. `
+                `Analyse en cours, en arrière-plan. Reste : ${parts.join(", ") || "rien"}. `
                 + "Elle avance chaque minute ; vous pouvez quitter cette page."),
             h(document, "button", {class: "btn btn-outline-secondary", type: "button", onclick: () => backfill(false)}, "Arrêter"));
-        } else if (before > 0) {
+        } else if (cueBefore > 0 || introBefore > 0) {
+            const parts = [];
+            if (cueBefore > 0) parts.push(`${plural(cueBefore, "fichier", "fichiers")} sans aucun point de cue`);
+            if (introBefore > 0) parts.push(`${plural(introBefore, "fichier", "fichiers")} sans intro_end`);
             lines.push(h(document, "p", {},
-                `${plural(before, "fichier déjà présent", "fichiers déjà présents")} dans les médias `
-                + `${before > 1 ? "n'ont" : "n'a"} aucun point de cue (fichiers de plus de 8 minutes et répertoires exclus non comptés).`),
-            h(document, "button", {class: "btn btn-outline-primary", type: "button", disabled: !state.settings.enabled,
-                onclick: () => backfill(true)}, before > 1 ? "Analyser ces fichiers" : "Analyser ce fichier"));
-            if (!state.settings.enabled) {
+                `Fichiers déjà présents dans les médias : ${parts.join(", ")} (fichiers de plus de 8 minutes et répertoires `
+                + "exclus non comptés ; pour l'intro, fichiers de moins de 60 s non comptés non plus)."),
+            h(document, "button", {class: "btn btn-outline-primary", type: "button", disabled: !s.enabled,
+                onclick: () => backfill(true)}, "Analyser ces fichiers"));
+            if (!s.enabled) {
                 lines.push(h(document, "div", {class: "form-text"}, "Activez d'abord le traitement des fichiers."));
             }
         } else {
-            lines.push(h(document, "p", {class: "text-muted"}, "Tous les fichiers concernés ont leurs points de cue."));
+            lines.push(h(document, "p", {class: "text-muted"}, "Tous les fichiers concernés ont été analysés."));
         }
-        if (state.pending > 0 && !state.backfill) {
+
+        const pending = [];
+        if (s.cue_enabled && state.pending > 0) pending.push(`${plural(state.pending, "nouveau fichier", "nouveaux fichiers")} pour les points de cue`);
+        if (introOn && intro.pending > 0) pending.push(`${plural(intro.pending, "nouveau fichier", "nouveaux fichiers")} pour l'intro`);
+        if (pending.length > 0 && !state.backfill) {
             lines.push(h(document, "p", {class: "mt-3 mb-0"},
-                `${plural(state.pending, "nouveau fichier", "nouveaux fichiers")} en attente d'analyse (une minute après le traitement d'AzuraCast).`));
+                `En attente d'analyse (une minute après le traitement d'AzuraCast) : ${pending.join(", ")}.`));
         }
-        if (state.failed > 0) {
+        if (introOn && intro.none > 0) {
+            lines.push(h(document, "p", {class: "mt-3 mb-0 text-body-secondary"},
+                `${plural(intro.none, "fichier", "fichiers")} sans voix trouvée dans les ${formatNumber(intro.analysed_seconds)} premières secondes : `
+                + "intro_end laissé vide (à compléter à la main si nécessaire)."));
+        }
+        const failed = state.failed + (introOn ? intro.failed : 0);
+        if (failed > 0) {
             lines.push(h(document, "p", {class: "mt-3 mb-0 text-danger"},
-                `${plural(state.failed, "fichier n'a", "fichiers n'ont")} pas pu être analysé${state.failed > 1 ? "s" : ""} `
+                `${plural(failed, "analyse a", "analyses ont")} échoué `
                 + "(détails dans le journal d'AzuraCast, Administration › Journaux du système). "
                 + "Un nouvel essai a lieu après 24 h, trois fois au plus."));
         }
@@ -441,14 +513,41 @@ function mount(document, window, basePath) {
             }
             values[key] = value;
         }
+        const margin = parseThreshold(pane.querySelector("#tf-intro_margin").value);
+        if (margin === null) {
+            message("danger", "Saisissez un nombre pour la marge avant la voix.");
+            pane.querySelector("#tf-intro_margin").focus();
+            return;
+        }
         const body = {
             enabled: pane.querySelector("#tf-enabled").checked,
+            cue_enabled: pane.querySelector("#tf-cue_enabled").checked,
+            intro_enabled: pane.querySelector("#tf-intro_enabled").checked,
+            intro_margin: margin,
             ...values,
             excluded_folders: [...pane.querySelectorAll(".tf-excluded:checked:not(:disabled)")].map((input) => input.value),
         };
         setBusy(true);
         message("", "");
         api(view.stationId, "/settings", body)
+            .then((state) => {
+                if (current !== view) return;
+                view.state = {...view.state, ...state};
+                render();
+                message("success", state.message);
+            })
+            .catch((error) => {
+                if (current !== view) return;
+                setBusy(false);
+                message("danger", error.message);
+            });
+    }
+
+    function createField() {
+        const view = current;
+        if (!view?.state) return;
+        setBusy(true);
+        api(view.stationId, "/intro-field", {})
             .then((state) => {
                 if (current !== view) return;
                 view.state = {...view.state, ...state};

@@ -67,15 +67,20 @@ check_compatibility() {
         warn "AzuraCast ne semble plus donner la priorité aux points de cue personnalisés (Annotations.php)."
     in_web grep -q '"azuracast_autocue"' "$liq" ||
         warn "Liquidsoap ne semble plus lire les points de cue envoyés par AzuraCast (azuracast.liq)."
-    # 3. Media processing: date of processing and the "media" queue.
+    # 3. Custom fields (for "intro_end"): their tables, and their values sent to Liquidsoap.
+    in_web grep -q "station_media_custom_field" "$src/Entity/StationMediaCustomField.php" ||
+        warn "la table des champs personnalisés a changé (StationMediaCustomField.php) : intro_end ne peut plus être écrit."
+    in_web grep -q "customFieldRepo->getCustomFields" "$src/Radio/AutoDJ/Annotations.php" ||
+        warn "AzuraCast ne semble plus envoyer les champs personnalisés (intro_end) à Liquidsoap (Annotations.php)."
+    # 4. Media processing: date of processing and the "media" queue.
     in_web grep -q 'media->mtime = time()' "$src/Media/MediaProcessor.php" ||
         warn "la date de traitement des fichiers (mtime) n'est plus mise à jour comme prévu (MediaProcessor.php)."
     in_web grep -q "SlowMedia = 'media'" "$src/MessageQueue/QueueNames.php" ||
         warn "la file d'attente « media » d'AzuraCast a changé (QueueNames.php)."
-    # 4. The settings page where the tab is added.
+    # 5. The settings page where the tab is added.
     in_web grep -rqs 'hdr_edit_profile' /var/azuracast/www/web/static/vite_dist ||
         warn "la page « Paramètres de la station » a changé : l'onglet risque de ne plus s'afficher (l'analyse continue)."
-    # 5. Tools used for the analysis.
+    # 6. Tools used for the analysis.
     in_web sh -c 'command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null' ||
         warn "ffmpeg ou ffprobe est introuvable dans le conteneur : aucune analyse ne sera possible."
 

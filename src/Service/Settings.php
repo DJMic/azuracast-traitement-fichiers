@@ -30,10 +30,19 @@ final class Settings
         'cross_threshold' => [-40.0, 0.0],
     ];
 
+    /** Safety margin taken off the start of the voice for "intro_end" (seconds). */
+    public const array INTRO_MARGIN_LIMITS = [0.0, 5.0];
+
+    /** Short name of AzuraCast's custom field that receives the end of the intro. */
+    public const string INTRO_FIELD = 'intro_end';
+
     public static function defaults(): array
     {
         return [
+            // Main switch of the plugin.
             'enabled' => false,
+            // Cue points and gain (cue_in, cue_out, fade_in, fade_out, cross_start_next, amplify).
+            'cue_enabled' => true,
             'cue_in_threshold' => -28.0,
             'cue_out_threshold' => -28.0,
             'cross_threshold' => -5.0,
@@ -41,6 +50,11 @@ final class Settings
             'excluded_folders' => [],
             // Time of the first activation: only files added since then are analysed automatically.
             'activated_at' => 0,
+            // End of the intro, written in the custom field "intro_end".
+            'intro_enabled' => false,
+            'intro_margin' => 0.8,
+            // Time the intro detection was first turned on (same rule as activated_at).
+            'intro_activated_at' => 0,
         ];
     }
 
@@ -57,6 +71,14 @@ final class Settings
         }
         $settings['excluded_folders'] = self::folders($data['excluded_folders'] ?? []);
         $settings['activated_at'] = max(0, (int)($data['activated_at'] ?? 0));
+        $settings['cue_enabled'] = (bool)($data['cue_enabled'] ?? true);
+        $settings['intro_enabled'] = (bool)($data['intro_enabled'] ?? false);
+        $margin = $data['intro_margin'] ?? null;
+        [$min, $max] = self::INTRO_MARGIN_LIMITS;
+        if (is_numeric($margin) && (float)$margin >= $min && (float)$margin <= $max) {
+            $settings['intro_margin'] = round((float)$margin, 1);
+        }
+        $settings['intro_activated_at'] = max(0, (int)($data['intro_activated_at'] ?? 0));
 
         return $settings;
     }
@@ -97,8 +119,25 @@ final class Settings
 
         $settings['excluded_folders'] = self::folders($input['excluded_folders'] ?? []);
 
+        $settings['cue_enabled'] = filter_var($input['cue_enabled'] ?? true, FILTER_VALIDATE_BOOL);
+        $settings['intro_enabled'] = filter_var($input['intro_enabled'] ?? false, FILTER_VALIDATE_BOOL);
+        $raw = $input['intro_margin'] ?? $settings['intro_margin'];
+        $raw = is_string($raw) ? str_replace(',', '.', trim($raw)) : $raw;
+        [$min, $max] = self::INTRO_MARGIN_LIMITS;
+        if (!is_numeric($raw) || round((float)$raw, 1) < $min || round((float)$raw, 1) > $max) {
+            throw new InvalidArgumentException(sprintf(
+                'Marge avant la voix : la valeur doit être comprise entre %s et %s s.',
+                self::number($min),
+                self::number($max)
+            ));
+        }
+        $settings['intro_margin'] = round((float)$raw, 1);
+
         if ($settings['enabled'] && $settings['activated_at'] === 0) {
             $settings['activated_at'] = $now;
+        }
+        if ($settings['enabled'] && $settings['intro_enabled'] && $settings['intro_activated_at'] === 0) {
+            $settings['intro_activated_at'] = $now;
         }
 
         return $settings;

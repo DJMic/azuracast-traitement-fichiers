@@ -8,6 +8,7 @@ use App\Container\EntityManagerAwareTrait;
 use App\Entity\Station;
 use App\Entity\StationMedia;
 use Plugin\AzuracastTraitementFichiers\Service\Analyzer;
+use Plugin\AzuracastTraitementFichiers\Service\IntroDetector;
 use Plugin\AzuracastTraitementFichiers\Service\MediaFinder;
 use Plugin\AzuracastTraitementFichiers\Service\Processor;
 use Plugin\AzuracastTraitementFichiers\Service\Settings;
@@ -24,13 +25,13 @@ use Throwable;
 /**
  * docker compose exec web azuracast_cli traitement-fichiers:analyser <station> <média>
  *
- * Analyses one file with the station's settings and shows the values, without saving anything
- * (unless --enregistrer, and only if the file's values are all empty). <média> is the ID of the
+ * Analyses one file with the station's settings and shows the values, cue points and end of the
+ * intro, without saving anything (unless --enregistrer, and only where the file's values are empty). <média> is the ID of the
  * file or its path in the station's media.
  */
 #[AsCommand(
     name: self::NAME,
-    description: 'Traitement Fichiers : analyse un fichier et affiche ses points de cue (essai, sans enregistrer).'
+    description: 'Traitement Fichiers : analyse un fichier et affiche ses points de cue et la fin de son intro (essai, sans enregistrer).'
 )]
 final class AnalyseCommand extends Command
 {
@@ -40,6 +41,7 @@ final class AnalyseCommand extends Command
 
     public function __construct(
         private readonly Analyzer $analyzer,
+        private readonly IntroDetector $introDetector,
         private readonly Store $store,
         private readonly Processor $processor
     ) {
@@ -50,7 +52,7 @@ final class AnalyseCommand extends Command
     {
         $this->addArgument('station', InputArgument::REQUIRED, 'ID ou nom court de la station')
             ->addArgument('media', InputArgument::REQUIRED, 'ID du fichier, ou son chemin dans les médias de la station')
-            ->addOption('enregistrer', null, InputOption::VALUE_NONE, 'Enregistrer les valeurs si celles du fichier sont toutes vides');
+            ->addOption('enregistrer', null, InputOption::VALUE_NONE, 'Enregistrer les valeurs là où celles du fichier sont vides');
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
@@ -93,10 +95,13 @@ final class AnalyseCommand extends Command
         }
 
         try {
-            $result = $this->processor->withFile(
+            [$result, $onset] = $this->processor->withFile(
                 $storageLocation,
                 $media->path,
-                fn(string $path): array => $this->analyzer->analyse($path, $settings, $maxOverlap, $media->length)
+                fn(string $path): array => [
+                    $this->analyzer->analyse($path, $settings, $maxOverlap, $media->length),
+                    $media->length >= IntroDetector::MIN_DURATION ? $this->introDetector->detect($path) : false,
+                ]
             );
         } catch (Throwable $e) {
             $io->error($e->getMessage());
@@ -104,17 +109,32 @@ final class AnalyseCommand extends Command
             return 1;
         }
 
+        $finder = $this->processor->finder();
+        $current = $media->extra_metadata->toArray() ?? [];
+        $empty = MediaFinder::isEmpty($current);
+        $cueIn = $empty ? $result['values']['cue_in'] : $finder->cueIn((int)$media->id);
+        $introEnd = is_float($onset) ? IntroDetector::introEnd($onset, (float)$settings['intro_margin'], $cueIn) : null;
+
         $io->writeln(sprintf('Sonie intégrée : %.1f LUFS%s', $result['lufs'], $result['cross_found'] ? '' : ' (aucun point de fondu trouvé)'));
-        $io->table(['Champ', 'Valeur'], array_map(
+        $rows = array_map(
             static fn(string $field, float $value): array => [$field, $value],
             array_keys($result['values']),
             array_values($result['values'])
-        ));
+        );
+        $rows[] = [Settings::INTRO_FIELD, match (true) {
+            $onset === false => 'non analysé (fichier de moins de 60 s)',
+            $onset === null => 'vide : aucune voix trouvée dans les 45 premières secondes',
+            default => sprintf('%s (voix à %s s, marge %s s)', $introEnd, $onset, $settings['intro_margin']),
+        }];
+        $io->table(['Champ', 'Valeur'], $rows);
 
-        $current = $media->extra_metadata->toArray() ?? [];
-        $empty = MediaFinder::isEmpty($current);
         if (!$empty) {
             $io->writeln('Valeurs actuelles dans AzuraCast : ' . json_encode(array_filter($current, static fn($v) => $v !== null)));
+        }
+        $field = $finder->introField();
+        $introFilled = $field !== null && $finder->introStatus([(int)$media->id], $field['id'])[(string)$media->id]['filled'];
+        if ($introFilled) {
+            $io->writeln('intro_end a déjà une valeur dans AzuraCast.');
         }
 
         if (!$input->getOption('enregistrer')) {
@@ -122,18 +142,33 @@ final class AnalyseCommand extends Command
 
             return 0;
         }
+
+        $code = 0;
         if (!$empty) {
-            $io->warning('Le fichier a déjà des valeurs : elles ne sont pas remplacées.');
-
-            return 1;
+            $io->warning('Points de cue : le fichier a déjà des valeurs, elles ne sont pas remplacées.');
+            $code = 1;
+        } elseif ($finder->write((int)$media->id, (int)$media->mtime, $result['values'])) {
+            $io->success('Points de cue enregistrés.');
+        } else {
+            $io->warning('Points de cue non enregistrés : le fichier a été modifié entre-temps.');
+            $code = 1;
         }
-        if ($this->processor->finder()->write((int)$media->id, (int)$media->mtime, $result['values'])) {
-            $io->success('Valeurs enregistrées.');
 
-            return 0;
+        if ($introEnd !== null) {
+            if ($field === null) {
+                $io->warning('intro_end non enregistré : le champ personnalisé « intro_end » n\'existe pas.');
+                $code = 1;
+            } elseif ($introFilled) {
+                $io->warning('intro_end : le fichier a déjà une valeur, elle n\'est pas remplacée.');
+                $code = 1;
+            } elseif ($finder->writeIntroEnd((int)$media->id, (int)$media->mtime, $field['id'], $introEnd)) {
+                $io->success('intro_end enregistré.');
+            } else {
+                $io->warning('intro_end non enregistré : le fichier a été modifié entre-temps.');
+                $code = 1;
+            }
         }
-        $io->warning('Rien n\'a été enregistré : le fichier a été modifié entre-temps.');
 
-        return 1;
+        return $code;
     }
 }

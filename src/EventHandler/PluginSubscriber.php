@@ -58,6 +58,7 @@ final class PluginSubscriber implements EventSubscriberInterface
                 $group->get('/state', PanelController::class . ':stateAction');
                 $group->post('/settings', PanelController::class . ':saveAction');
                 $group->post('/backfill', PanelController::class . ':backfillAction');
+                $group->post('/intro-field', PanelController::class . ':introFieldAction');
             }
         )
             ->add(new Middleware\Permissions(StationPermissions::Broadcasting, true))

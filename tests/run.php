@@ -9,7 +9,7 @@ declare(strict_types=1);
 //    The tables of that database are dropped and recreated.
 
 require __DIR__ . '/stubs.php';
-foreach (['Plugin', 'Shell', 'Settings', 'Store', 'Analyzer', 'Sql', 'MediaFinder', 'DbalSql', 'Processor'] as $class) {
+foreach (['Plugin', 'Shell', 'Settings', 'Store', 'Analyzer', 'IntroDetector', 'Sql', 'MediaFinder', 'DbalSql', 'Processor'] as $class) {
     require __DIR__ . '/../src/Service/' . $class . '.php';
 }
 
@@ -25,6 +25,7 @@ use App\Flysystem\ExtendedFilesystemInterface;
 use App\MessageQueue\QueueManagerInterface;
 use App\MessageQueue\QueueNames;
 use Plugin\AzuracastTraitementFichiers\Service\Analyzer;
+use Plugin\AzuracastTraitementFichiers\Service\IntroDetector;
 use Plugin\AzuracastTraitementFichiers\Service\MediaFinder;
 use Plugin\AzuracastTraitementFichiers\Service\Processor;
 use Plugin\AzuracastTraitementFichiers\Service\Settings;
@@ -92,6 +93,36 @@ function noise(string $name, float $silence, float $seconds, string $extra = '')
     );
 }
 
+/** Wide stereo "instrumental" bed (decorrelated left/right), WAV. */
+function bed(string $name, float $seconds, float $level): string
+{
+    return ffmpeg(
+        $name,
+        '-f', 'lavfi', '-i', "anoisesrc=d=$seconds:c=pink:a=$level:r=44100:seed=11",
+        '-f', 'lavfi', '-i', "anoisesrc=d=$seconds:c=pink:a=$level:r=44100:seed=12",
+        '-filter_complex', '[0][1]join=inputs=2:channel_layout=stereo',
+        '-c:a', 'pcm_s16le'
+    );
+}
+
+/** Song: wide bed, and a centred "voice" (sung-like tone with vibrato) from $voiceAt seconds. */
+function song(string $name, float $seconds, ?float $voiceAt): string
+{
+    $bed = bed('bed-' . $seconds . '.wav', $seconds, 0.06);
+    if ($voiceAt === null) {
+        return $bed;
+    }
+    $ms = (int)round($voiceAt * 1000);
+
+    return ffmpeg(
+        $name,
+        '-i', $bed,
+        '-f', 'lavfi', '-i', "sine=f=520:d=$seconds:r=44100",
+        '-filter_complex', "[1]vibrato=f=5:d=0.5,tremolo=f=3:d=0.4,volume=0.35,aformat=channel_layouts=stereo,adelay=$ms:all=1,atrim=end={$seconds}[v];[0][v]amix=inputs=2:normalize=0",
+        '-t', (string)$seconds
+    );
+}
+
 // --- Settings ---------------------------------------------------------------------------------
 $defaults = Settings::defaults();
 check('défauts : -28 / -28 / -5, désactivé', [$defaults['cue_in_threshold'], $defaults['cue_out_threshold'], $defaults['cross_threshold'], $defaults['enabled']], [-28.0, -28.0, -5.0, false]);
@@ -110,6 +141,11 @@ check('réactivation : la date de première activation est gardée', $again['act
 throws('seuil hors limites refusé', fn() => Settings::fromInput(['cue_in_threshold' => -80, 'cue_out_threshold' => -28, 'cross_threshold' => -5], $defaults, 1), 'entre');
 throws('seuil non numérique refusé', fn() => Settings::fromInput(['cue_in_threshold' => 'abc', 'cue_out_threshold' => -28, 'cross_threshold' => -5], $defaults, 1), 'nombre');
 throws('seuil de fondu sous le seuil de fin refusé', fn() => Settings::fromInput(['cue_in_threshold' => -28, 'cue_out_threshold' => -28, 'cross_threshold' => -30], $defaults, 1), 'plus élevé');
+check('intro : désactivée par défaut, marge 0,8 s, points de cue activés', [$defaults['intro_enabled'], $defaults['intro_margin'], $defaults['cue_enabled']], [false, 0.8, true]);
+check('intro : pas de date d\'activation tant qu\'elle est éteinte', $saved['intro_activated_at'], 0);
+$withIntro = Settings::fromInput(['enabled' => true, 'cue_enabled' => false, 'intro_enabled' => true, 'intro_margin' => '1,5', 'cue_in_threshold' => -28, 'cue_out_threshold' => -28, 'cross_threshold' => -5], $saved, 5000);
+check('intro : activée, marge à virgule, points de cue éteints', [$withIntro['intro_enabled'], $withIntro['intro_margin'], $withIntro['cue_enabled'], $withIntro['intro_activated_at'], $withIntro['activated_at']], [true, 1.5, false, 5000, 1000]);
+throws('marge hors limites refusée', fn() => Settings::fromInput(['intro_margin' => 9, 'cue_in_threshold' => -28, 'cue_out_threshold' => -28, 'cross_threshold' => -5], $defaults, 1), 'Marge');
 check('fichier abîmé : valeurs par défaut', Settings::withDefaults(['cue_in_threshold' => 'n', 'excluded_folders' => 'x'])['cue_in_threshold'], -28.0);
 
 // --- Store ------------------------------------------------------------------------------------
@@ -211,6 +247,22 @@ check('liste construite : point de fondu après la dernière mesure forte', $com
 check('liste construite : fade_out', $computed['fade_out'], 1.0);
 check('liste construite : amplify', $computed['amplify'], -4.0);
 
+// --- Intro detection ------------------------------------------------------------------------------
+$detector = new IntroDetector();
+foreach ([[3.25, 3.25], [8.0, 8.0], [15.5, 15.5], [31.0, 31.0]] as [$at, $expected]) {
+    near("début de la voix à $at s", (float)$detector->detect(song("voice-$at.mp3", 70, $at)), $expected, 0.26);
+}
+check('voix dès le début : début à 0', $detector->detect(song('voice-0.mp3', 70, 0.0)), 0.0);
+check('fichier très calme dans la bande de la voix : aucune voix', $detector->detect(bed('quiet.wav', 70, 0.06)), null);
+$silentStart = ffmpeg('silence2-voice8.mp3', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo:d=2', '-i', song('voice-8b.mp3', 68, 8.0), '-filter_complex', '[0][1]concat=n=2:v=0:a=1');
+near('analyse depuis le début du fichier (2 s de silence + voix à 8 s)', (float)$detector->detect($silentStart), 10.0, 0.26);
+$mono = ffmpeg('voice-8-mono.mp3', '-i', song('voice-8c.mp3', 70, 8.0), '-ac', '1');
+near('fichier mono', (float)$detector->detect($mono), 8.0, 0.26);
+check('intro_end = voix - marge, au dixième vers le bas', IntroDetector::introEnd(15.5, 0.8, 0.0), 14.7);
+check('intro_end jamais avant le cue_in', IntroDetector::introEnd(3.0, 0.8, 4.3), 4.3);
+check('intro_end jamais négatif', IntroDetector::introEnd(0.25, 0.8, 0.0), 0.0);
+throws('moins de 2 s analysées : refusé', fn() => IntroDetector::onset(array_fill(0, 5, ['mid' => 0.1, 'side' => 0.0, 'zcr' => 0.1])), 'trop court');
+
 // --- Database and background processing ---------------------------------------------------------
 final class PdoSql implements Sql
 {
@@ -261,6 +313,13 @@ if ($pdo !== null) {
     $pdo->exec('CREATE TABLE station_media (id INT AUTO_INCREMENT PRIMARY KEY, storage_location_id INT NOT NULL,
         path VARCHAR(500) NOT NULL, length DOUBLE NOT NULL, size BIGINT NOT NULL, mtime INT NOT NULL,
         uploaded_at INT NOT NULL, extra_metadata LONGTEXT NULL CHECK (extra_metadata IS NULL OR JSON_VALID(extra_metadata)))');
+    // AzuraCast's custom fields (shared by all stations) and their values per file.
+    $pdo->exec('DROP TABLE IF EXISTS station_media_custom_field, custom_field');
+    $pdo->exec('CREATE TABLE custom_field (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL,
+        short_name VARCHAR(100) NOT NULL, auto_assign VARCHAR(100) DEFAULT NULL)');
+    $pdo->exec('CREATE TABLE station_media_custom_field (id INT AUTO_INCREMENT PRIMARY KEY, media_id INT NOT NULL,
+        field_id INT NOT NULL, field_value VARCHAR(255) DEFAULT NULL)');
+    $pdo->exec("INSERT INTO custom_field (name, short_name, auto_assign) VALUES ('Humeur', 'mood', NULL)");
     $pdo->exec('INSERT INTO station VALUES (1, 1), (2, 1), (3, 0)');
 
     $now = time();
@@ -444,10 +503,11 @@ if ($pdo !== null) {
         new Environment($temp),
         $logger,
         new Analyzer(),
+        new IntroDetector(),
         $store,
         $sql
     );
-    $metadata = static function (string $path) use ($sql, $ids): ?array {
+    $metadata = static function (string $path) use ($sql, &$ids): ?array {
         $raw = $sql->fetchAll('SELECT extra_metadata FROM station_media WHERE id = ?', [$ids[$path]])[0]['extra_metadata'];
 
         return $raw === null ? null : json_decode($raw, true);
@@ -510,6 +570,142 @@ if ($pdo !== null) {
     $pdo->exec('DELETE FROM station_media WHERE id = ' . $ids['MP3/broken.mp3']);
     $processor->run();
     check('fichier supprimé : échec oublié', $store->readState($configs[1])['failures'], []);
+
+    // --- End of the intro: custom field "intro_end" ----------------------------------------------
+    check('champ intro_end absent', $finder->introField(), null);
+    $field = $finder->createIntroField();
+    check('champ intro_end créé, sans attribution automatique', [$field['name'], $field['auto_assign']], ['intro_end', null]);
+    check('création idempotente', $finder->createIntroField()['id'], $field['id']);
+    $fieldId = $field['id'];
+
+    // Station 4: its own (remote, S3-like) storage, cue points and intro both on.
+    $voice8 = song('voice8.mp3', 70, 8.0);
+    $quiet = ffmpeg('quiet.mp3', '-i', bed('quiet2.wav', 70, 0.06));
+    $sources = [
+        'Titres/voix8.mp3' => $voice8,
+        'Titres/instrumental.mp3' => $quiet,
+        'Titres/deja-cue.mp3' => $voice8,
+        'Titres/deja-intro.mp3' => $voice8,
+        'Titres/intro-vide.mp3' => $voice8,
+        'Titres/court.mp3' => $song,
+        'Exclu/voix.mp3' => $voice8,
+    ];
+    $s3 = new class($sources) implements ExtendedFilesystemInterface {
+        public array $downloads = [];
+
+        public function __construct(private array $sources)
+        {
+        }
+
+        public function fileExists(string $path): bool
+        {
+            return isset($this->sources[$path]);
+        }
+
+        public function fileSize(string $path): int
+        {
+            return (int)filesize($this->sources[$path]);
+        }
+
+        public function readStream(string $path)
+        {
+            $this->downloads[$path] = ($this->downloads[$path] ?? 0) + 1;
+
+            return fopen($this->sources[$path], 'rb');
+        }
+
+        public function getLocalPath(string $path): string
+        {
+            throw new LogicException('AzuraCast\'s shared temporary copy must not be used');
+        }
+    };
+    $cueDone = json_encode(['cue_in' => 9.5, 'cue_out' => 69.0, 'fade_in' => 0, 'fade_out' => 3.0, 'cross_start_next' => 66.0, 'amplify' => -2.0]);
+    foreach ([
+        ['Titres/voix8.mp3', 70.0, null],
+        ['Titres/instrumental.mp3', 70.0, null],
+        ['Titres/deja-cue.mp3', 70.0, $cueDone],
+        ['Titres/deja-intro.mp3', 70.0, null],
+        ['Titres/intro-vide.mp3', 70.0, null],
+        ['Titres/court.mp3', 20.5, null],
+        ['Exclu/voix.mp3', 70.0, null],
+    ] as [$path, $length, $json]) {
+        $insert->execute([$path, $length, filesize($sources[$path]), $now - 120, $now - 130, $json, 3]);
+        $ids[$path] = (int)$pdo->lastInsertId();
+    }
+    $pdo->exec("INSERT INTO station_media_custom_field (media_id, field_id, field_value) VALUES
+        ({$ids['Titres/deja-intro.mp3']}, $fieldId, '12.0'), ({$ids['Titres/intro-vide.mp3']}, $fieldId, ''),
+        ({$ids['Titres/voix8.mp3']}, 1, 'joyeux')");
+
+    $introSettings = ['activated_at' => $activated, 'intro_activated_at' => $activated, 'excluded_folders' => ['Exclu']] + Settings::defaults();
+    check(
+        'candidats intro : 60 s minimum, champ vide, dossier exclu écarté',
+        $paths($finder->introCandidates(3, $fieldId, $introSettings, false, $now)),
+        ['Titres/voix8.mp3', 'Titres/instrumental.mp3', 'Titres/deja-cue.mp3', 'Titres/intro-vide.mp3']
+    );
+    check('intro : avant l\'activation de l\'option, rien', $finder->countIntro(3, $fieldId, ['intro_activated_at' => $now + 10] + $introSettings, false), 0);
+
+    $pdo->exec('INSERT INTO station VALUES (4, 1)');
+    $configs[4] = $work . '/st4/config';
+    $stations[4] = new Station(4, 'Intro', new StorageLocation(3, new StorageLocationAdapterKind(false)), new StationBackendConfiguration(4.0, 'normal'), $configs[4]);
+    $store->writeSettings($configs[4], ['enabled' => true, 'intro_enabled' => true] + $introSettings);
+    $processor = new Processor(
+        new class($stations) implements ReloadableEntityManagerInterface {
+            public function __construct(private array $stations)
+            {
+            }
+
+            public function find(string $class, mixed $id): ?object
+            {
+                return $this->stations[(int)$id] ?? null;
+            }
+        },
+        new StorageLocationRepository([1 => $localFs, 2 => $remoteFs, 3 => $s3]),
+        $queue,
+        $cache,
+        new Environment($temp),
+        $logger,
+        new Analyzer(),
+        new IntroDetector(),
+        $store,
+        $sql
+    );
+    $intro = static function (string $path) use ($sql, &$ids, $fieldId): ?string {
+        $rows = $sql->fetchAll('SELECT field_value FROM station_media_custom_field WHERE media_id = ? AND field_id = ?', [$ids[$path], $fieldId]);
+
+        return $rows === [] ? null : $rows[0]['field_value'];
+    };
+
+    $stats = $processor->run();
+    check('passage : points de cue (5 fichiers) et intro (3 écrites, 1 sans voix)', [$stats['analysed'], $stats['intro'], $stats['intro_none'], $stats['failed']], [5, 3, 1, 0]);
+    check('intro_end écrit : voix à 8 s - 0,8 s', $intro('Titres/voix8.mp3'), '7.2');
+    check('intro_end jamais avant le cue_in existant (9,5 s)', $intro('Titres/deja-cue.mp3'), '9.5');
+    check('valeur intro_end vide complétée', $intro('Titres/intro-vide.mp3'), '7.2');
+    check('valeur intro_end existante intacte', $intro('Titres/deja-intro.mp3'), '12.0');
+    check('aucune voix : intro_end laissé vide', $intro('Titres/instrumental.mp3'), null);
+    check('fichier court : pas d\'intro', $intro('Titres/court.mp3'), null);
+    check('dossier exclu : rien', [$intro('Exclu/voix.mp3'), $metadata('Exclu/voix.mp3')], [null, null]);
+    check('autre champ personnalisé intact', $sql->fetchAll('SELECT field_value FROM station_media_custom_field WHERE media_id = ? AND field_id = 1', [$ids['Titres/voix8.mp3']])[0]['field_value'], 'joyeux');
+    check('points de cue existants intacts', $metadata('Titres/deja-cue.mp3')['cue_in'], 9.5);
+    check('un seul téléchargement par fichier pour les deux analyses', $s3->downloads, ['Titres/voix8.mp3' => 1, 'Titres/instrumental.mp3' => 1, 'Titres/deja-cue.mp3' => 1, 'Titres/deja-intro.mp3' => 1, 'Titres/intro-vide.mp3' => 1, 'Titres/court.mp3' => 1]);
+    check('« sans voix » mémorisé', array_keys($store->readState($configs[4])['intro_none']), [$ids['Titres/instrumental.mp3']]);
+
+    $stats = $processor->run();
+    check('2e passage : rien à refaire (le fichier sans voix n\'est pas réanalysé)', [$stats['analysed'], $stats['intro'], $stats['intro_none']], [0, 0, 0]);
+    $pdo->exec('UPDATE station_media SET mtime = mtime + 1 WHERE id = ' . $ids['Titres/instrumental.mp3']);
+    $stats = $processor->run();
+    check('fichier retraité par AzuraCast : intro réanalysée', $stats['intro_none'], 1);
+
+    // Intro only (cue points off), on a new file.
+    $store->writeSettings($configs[4], ['enabled' => true, 'intro_enabled' => true, 'cue_enabled' => false] + $introSettings);
+    $insert->execute(['Titres/nouveau.mp3', 70.0, filesize($voice8), $now - 120, $now - 100, null, 3]);
+    $ids['Titres/nouveau.mp3'] = (int)$pdo->lastInsertId();
+    (fn() => $this->sources['Titres/nouveau.mp3'] = $voice8)->call($s3);
+    $stats = $processor->run();
+    check('points de cue éteints : intro seule', [$stats['analysed'], $stats['intro'], $metadata('Titres/nouveau.mp3'), $intro('Titres/nouveau.mp3')], [0, 1, null, '7.2']);
+
+    // Field with automatic assignment from tags: AzuraCast would erase the values (reported in the tab).
+    $pdo->exec("UPDATE custom_field SET auto_assign = 'intro_end' WHERE id = $fieldId");
+    check('attribution automatique détectée', $finder->introField()['auto_assign'], 'intro_end');
 }
 
 echo $failures === 0 ? "\nTous les tests sont passés.\n" : "\n$failures test(s) en échec.\n";

@@ -1,5 +1,14 @@
 # Changements
 
+## 1.4.0
+
+- **Détection de la fin de l'intro**, enregistrée dans le champ personnalisé `intro_end` : début de la voix (méthode de MCast, analysée par FFmpeg depuis le début du fichier) moins une marge réglable (0,8 s par défaut), arrondi au dixième vers le bas, jamais avant le cue_in. Activable séparément. Champ laissé vide si aucune voix n'est trouvée dans les 45 premières secondes. Fichiers de moins de 60 s, de plus de 8 minutes et des répertoires exclus ignorés. Une valeur existante n'est jamais remplacée.
+- Bouton pour créer le champ `intro_end` s'il manque (administrateurs des champs personnalisés), et avertissement si une attribution automatique effacerait ses valeurs.
+- Interrupteur séparé pour les points de cue : on peut n'utiliser que la détection d'intro.
+- Un seul téléchargement par fichier quand les deux analyses sont nécessaires.
+- `traitement-fichiers:analyser` affiche (et enregistre avec `--enregistrer`) aussi `intro_end`.
+- Vérification de compatibilité étendue aux champs personnalisés.
+
 ## 1.3.0
 
 - Toutes les valeurs sont enregistrées avec **un seul chiffre après la virgule**, comme `amplify`, arrondies pour ne jamais couper de son : `cue_in` vers le bas (au plus 0,09 s de silence gardé avant la musique), `cue_out` vers le haut (vers le bas s'il dépasserait la durée connue d'AzuraCast), `fade_out` vers le bas, et `cross_start_next` = `cue_out − fade_out`.

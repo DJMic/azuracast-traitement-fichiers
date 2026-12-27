@@ -1,22 +1,26 @@
 # AzuraCast Traitement Fichiers
 
-Plugin AzuraCast qui calcule **une seule fois** les points de cue et le gain des nouveaux fichiers, et les enregistre dans leurs **points de cue personnalisés** :
+Plugin AzuraCast qui calcule **une seule fois**, pour chaque nouveau fichier :
 
-- `cue_in`
-- `cue_out`
-- `fade_in`
-- `fade_out`
-- `cross_start_next`
-- `amplify` : le gain en dB, avec un chiffre après la virgule, pour une sonie de **−14 LUFS**.
+- ses **points de cue** et son **gain**, enregistrés dans ses points de cue personnalisés :
+  - `cue_in`
+  - `cue_out`
+  - `fade_in`
+  - `fade_out`
+  - `cross_start_next`
+  - `amplify` : le gain en dB, avec un chiffre après la virgule, pour une sonie de **−14 LUFS** ;
+- la **fin de son intro** (le moment où la voix commence), enregistrée dans le champ personnalisé **`intro_end`**. Cette fonction s'active séparément.
 
-Le calcul reprend celui de l'AutoCue interne de Liquidsoap (celui qu'utilise AzuraCast). La différence : l'AutoCue d'AzuraCast ne garde ses résultats que 7 jours et refait le calcul pendant la diffusion, au moment où Liquidsoap prépare le titre suivant. Avec ce plugin, chaque fichier est analysé une fois, en arrière-plan, juste après son ajout. On peut ensuite désactiver l'AutoCue d'AzuraCast.
+Le calcul des points de cue reprend celui de l'AutoCue interne de Liquidsoap (celui qu'utilise AzuraCast). La différence : l'AutoCue d'AzuraCast ne garde ses résultats que 7 jours et refait le calcul pendant la diffusion, au moment où Liquidsoap prépare le titre suivant. Avec ce plugin, chaque fichier est analysé une fois, en arrière-plan, juste après son ajout. On peut ensuite désactiver l'AutoCue d'AzuraCast.
+
+La détection de l'intro reprend la méthode de MCast (une version modifiée d'AzuraCast), appliquée depuis le début du fichier.
 
 Le plugin ajoute l'onglet **« Traitement Fichiers »** dans les **Paramètres de la station**, entre « AutoDJ » et « HLS ».
 
 ## Ce que fait le plugin, et ce qu'il ne fait pas
 
-- Il analyse les **nouveaux fichiers** dont les six valeurs personnalisées sont **toutes vides**.
-- Il ne touche **jamais** à un fichier qui a déjà une de ces valeurs, qu'elle vienne de ses tags (par exemple un fichier préparé avec `ajouter_cues.py`) ou qu'elle ait été saisie à la main dans AzuraCast.
+- Il calcule les points de cue des **nouveaux fichiers** dont les six valeurs personnalisées sont **toutes vides**, et la fin de l'intro de ceux dont `intro_end` est **vide**.
+- Il ne touche **jamais** à une valeur déjà présente, qu'elle vienne des tags du fichier (par exemple un fichier préparé avec `ajouter_cues.py`) ou qu'elle ait été saisie à la main dans AzuraCast.
 - Il ne fait rien quand l'audio d'un fichier est remplacé : ses anciennes valeurs restent. À vous de les corriger si nécessaire.
 - Il ignore les fichiers de **plus de 8 minutes** et ceux des **répertoires exclus** (sous-répertoires compris).
 - Il ne modifie pas les fichiers audio : les valeurs sont écrites seulement dans la base de données d'AzuraCast.
@@ -80,7 +84,21 @@ Valeurs fixes :
 - **Fondu de sortie maximal :** la durée du fondu enchaîné de l'onglet AutoDJ (« Crossfade Duration »). Tant qu'AutoCue est activé, AzuraCast masque ce champ, mais garde sa valeur, et le plugin l'utilise quand même. Si le fondu enchaîné est désactivé, la limite est de 6 s, la valeur par défaut de Liquidsoap.
 - **Durée maximale analysée : 8 minutes.**
 
-## Le calcul
+## La fin de l'intro (`intro_end`)
+
+À activer avec l'interrupteur « Détecter la fin de l'intro » de l'onglet.
+
+- **Le champ personnalisé `intro_end`** doit exister (Administration › Champs personnalisés, nom court `intro_end`). S'il manque, l'onglet le signale et, pour un administrateur, propose un bouton pour le créer. Le champ est commun à toutes les stations. AzuraCast affiche sa valeur dans « Modifier le morceau » et l'envoie à Liquidsoap avec chaque titre (`intro_end="14.7"`).
+- **Ne réglez pas d'attribution automatique** sur ce champ : AzuraCast effacerait alors sa valeur et la relirait dans les tags chaque fois qu'il retraite le fichier. L'onglet le signale.
+- **Le calcul** : FFmpeg analyse les 45 premières secondes **du fichier** (pas depuis le cue_in), dans la bande des fréquences de la voix (280–3 400 Hz), par tranches de 0,25 s. Pour chaque tranche, il mesure l'énergie du centre du mixage (où se trouve presque toujours la voix principale), celle des côtés, et le taux de passages par zéro. Un score de « voix probable » est comparé à un seuil tiré du morceau lui-même, et la voix commence à la première suite d'une seconde au-dessus de ce seuil. C'est la méthode de MCast ; ses résultats sont identiques sur nos fichiers de test.
+- **La valeur écrite** : début de la voix − la **marge** (0,8 s par défaut, réglable), arrondi au dixième vers le bas, jamais avant le cue_in. Si le chant commence tout de suite, `intro_end` vaut le cue_in.
+- **Aucune voix trouvée** (titre instrumental, intro de plus de 45 s) : le champ reste vide, et le fichier n'est pas réanalysé, sauf si AzuraCast le retraite.
+- **Fichiers ignorés** : moins de 60 s (jingles, virgules), plus de 8 minutes, répertoires exclus.
+- **C'est une estimation.** Un instrument soliste placé au centre (saxophone, guitare, synthé) peut passer pour une voix, et une intro instrumentale très régulière peut être prise pour un chant dès le début. Vérifiez sur quelques titres avec `traitement-fichiers:analyser` avant d'activer l'option.
+
+Quand un fichier a besoin des deux analyses, il n'est téléchargé qu'une fois (stockage S3). Les deux interrupteurs sont indépendants : on peut n'activer que l'un des deux.
+
+## Le calcul des points de cue
 
 Le plugin reprend `autocue.internal.implementation` de Liquidsoap (`src/libs/autocue.liq`) :
 
@@ -109,7 +127,7 @@ Différences voulues avec Liquidsoap :
 - **Écriture.** Les valeurs ne sont écrites que si le fichier n'a pas été retraité par AzuraCast pendant l'analyse et si ses valeurs sont toujours vides. La date de traitement d'AzuraCast (`mtime`) n'est pas modifiée, donc AzuraCast ne relit pas le fichier.
 - **Échecs.** Un fichier illisible ou silencieux est retenté 24 h plus tard, trois fois au plus. Il est retenté tout de suite si AzuraCast le retraite. Les erreurs sont écrites dans le journal d'AzuraCast (Administration › Journaux du système).
 - **Stations qui partagent leurs médias.** Les réglages de la station de plus petit identifiant (parmi celles où le plugin est activé) s'appliquent. L'onglet des autres stations le signale.
-- **Fichiers du plugin**, dans le dossier de configuration de chaque station (`/var/azuracast/stations/<station>/config/`) : `traitement-fichiers.json` (les réglages) et `traitement-fichiers-etat.json` (les échecs et l'analyse des fichiers existants). Ils ne sont touchés ni par les mises à jour d'AzuraCast ni par celles du plugin.
+- **Fichiers du plugin**, dans le dossier de configuration de chaque station (`/var/azuracast/stations/<station>/config/`) : `traitement-fichiers.json` (les réglages) et `traitement-fichiers-etat.json` (les échecs, les fichiers sans voix trouvée et l'analyse des fichiers existants). Ils ne sont touchés ni par les mises à jour d'AzuraCast ni par celles du plugin.
 
 ## Désactiver l'AutoCue d'AzuraCast
 
@@ -124,9 +142,9 @@ Une fois vos fichiers traités, désactivez **Activer AutoCue** (onglet AutoDJ),
 ```bash
 cd /var/azuracast
 
-# Analyser un fichier et afficher ses valeurs, sans rien enregistrer (ID ou chemin du fichier)
+# Analyser un fichier et afficher ses points de cue et son intro_end, sans rien enregistrer (ID ou chemin du fichier)
 docker compose exec web azuracast_cli traitement-fichiers:analyser 3 "MP3/Artiste - Titre.mp3"
-# … et les enregistrer si les valeurs du fichier sont toutes vides
+# … et les enregistrer là où les valeurs du fichier sont vides
 docker compose exec web azuracast_cli traitement-fichiers:analyser 3 6913 --enregistrer
 
 # Lancer tout de suite un passage du traitement en arrière-plan, avec le détail

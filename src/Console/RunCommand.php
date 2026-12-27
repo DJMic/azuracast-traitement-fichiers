@@ -38,8 +38,10 @@ final class RunCommand extends Command
         });
         if ($stats['skipped'] === '') {
             $io->success(sprintf(
-                '%d fichier(s) analysé(s), %d échec(s), %d en attente.',
+                'Points de cue : %d fichier(s). Fin d\'intro : %d fichier(s), %d sans voix trouvée. %d échec(s), %d en attente.',
                 $stats['analysed'],
+                $stats['intro'],
+                $stats['intro_none'],
                 $stats['failed'],
                 $stats['waiting']
             ));

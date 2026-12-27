@@ -58,6 +58,7 @@ final class Processor
         private readonly Environment $environment,
         private readonly LoggerInterface $logger,
         private readonly Analyzer $analyzer,
+        private readonly IntroDetector $introDetector,
         private readonly Store $store,
         ?Sql $sql = null
     ) {
@@ -75,13 +76,13 @@ final class Processor
     /**
      * @param ?callable(string): void $report Progress messages (console command).
      *
-     * @return array{analysed: int, failed: int, waiting: int, skipped: string}
+     * @return array{analysed: int, intro: int, intro_none: int, failed: int, waiting: int, skipped: string}
      */
     public function run(int $budget = self::BUDGET_SECONDS, ?callable $report = null): array
     {
         $report ??= static function (string $message): void {
         };
-        $stats = ['analysed' => 0, 'failed' => 0, 'waiting' => 0, 'skipped' => ''];
+        $stats = ['analysed' => 0, 'intro' => 0, 'intro_none' => 0, 'failed' => 0, 'waiting' => 0, 'skipped' => ''];
 
         $queued = $this->queueManager->getQueueCount(QueueNames::SlowMedia);
         if ($queued > 0) {
@@ -172,11 +173,15 @@ final class Processor
         return (string)$config->crossfade_type !== 'none' && (float)$config->crossfade > 0;
     }
 
-    /** @return int[] Files left aside because they failed recently or too often. */
-    public static function blockedIds(array $state, int $now): array
+    /**
+     * @param string $key "failures" (cue analysis) or "intro_failures" (intro detection).
+     *
+     * @return int[] Files left aside because they failed recently or too often.
+     */
+    public static function blockedIds(array $state, int $now, string $key = 'failures'): array
     {
         $ids = [];
-        foreach ($state['failures'] as $id => $failure) {
+        foreach ($state[$key] as $id => $failure) {
             if ($failure['count'] >= self::MAX_ATTEMPTS || $failure['next_at'] > $now) {
                 $ids[] = (int)$id;
             }
@@ -185,28 +190,50 @@ final class Processor
         return $ids;
     }
 
+    /** @return int[] Files left aside by the intro detection (failed recently, or no voice found). */
+    public static function introSkipIds(array $state, int $now): array
+    {
+        return array_values(array_unique([
+            ...self::blockedIds($state, $now, 'intro_failures'),
+            ...array_map('intval', array_keys($state['intro_none'])),
+        ]));
+    }
+
     private function processStation(Station $station, int $deadline, array &$stats, callable $report): void
     {
         $configDir = $station->getRadioConfigDir();
         $settings = $this->store->readSettings($configDir);
-        $state = $this->store->readState($configDir);
         $storageLocation = $station->media_storage_location;
         $locationId = (int)$storageLocation->id;
         $maxOverlap = self::maxOverlap($station);
         $now = time();
 
-        // A failure is forgotten when the file was deleted, processed again by AzuraCast (new
-        // mtime) or given values in the meantime.
-        $state = $this->forgetObsoleteFailures($configDir, $state);
+        $introField = $settings['intro_enabled'] ? $this->finder->introField() : null;
+        $fieldId = $introField['id'] ?? null;
 
-        $candidates = $this->finder->candidates(
-            $locationId,
-            $settings,
-            $state['backfill'],
-            $now,
-            self::blockedIds($state, $now)
-        );
-        if ($candidates === []) {
+        // A failure (or a "no voice") is forgotten when the file was deleted, processed again by
+        // AzuraCast (new mtime) or given a value in the meantime.
+        $state = $this->forgetObsolete($configDir, $this->store->readState($configDir), $fieldId);
+
+        $cueCandidates = $settings['cue_enabled']
+            ? $this->finder->candidates($locationId, $settings, $state['backfill'], $now, self::blockedIds($state, $now))
+            : [];
+        $introCandidates = $fieldId !== null
+            ? $this->finder->introCandidates($locationId, $fieldId, $settings, $state['backfill'], $now, self::introSkipIds($state, $now))
+            : [];
+
+        // One entry per file, with what it needs; one download for both analyses.
+        $work = [];
+        foreach ($cueCandidates as $media) {
+            $work[$media['id']] = ['media' => $media, 'cue' => true, 'intro' => false];
+        }
+        foreach ($introCandidates as $media) {
+            $work[$media['id']] ??= ['media' => $media, 'cue' => false, 'intro' => false];
+            $work[$media['id']]['intro'] = true;
+        }
+        uasort($work, static fn(array $a, array $b): int => [$a['media']['uploaded_at'], $a['media']['id']] <=> [$b['media']['uploaded_at'], $b['media']['id']]);
+
+        if ($work === []) {
             if ($state['backfill']) {
                 $this->store->updateState($configDir, static function (array $state): array {
                     $state['backfill'] = false;
@@ -223,84 +250,188 @@ final class Processor
         $fs = $this->storageLocationRepo->getAdapter($storageLocation)->getFilesystem();
         $isLocal = $storageLocation->adapter->isLocal();
 
-        foreach ($candidates as $media) {
+        foreach ($work as $item) {
             if (time() >= $deadline) {
                 break;
             }
+            $media = $item['media'];
             $temporary = null;
             try {
-                $failure = $state['failures'][(string)$media['id']] ?? null;
-
-                $file = $this->localFile($fs, $isLocal, $media, $temporary);
+                try {
+                    $file = $this->localFile($fs, $isLocal, $media, $temporary);
+                } catch (Throwable $e) {
+                    // Unreadable on the storage: a failure for each analysis it needed.
+                    foreach (['cue' => 'failures', 'intro' => 'intro_failures'] as $need => $key) {
+                        if ($item[$need]) {
+                            $state = $this->fail($configDir, $state, $key, $media, $e->getMessage(), $now, $stats, $report, $station);
+                        }
+                    }
+                    continue;
+                }
                 if ($file === null) {
                     $stats['waiting']++;
                     $report('En attente (fichier pas encore complet sur le stockage) : ' . $media['path']);
                     continue;
                 }
 
-                $started = microtime(true);
-                $result = $this->analyzer->analyse($file, $settings, $maxOverlap, $media['length']);
-                $written = $this->finder->write($media['id'], $media['mtime'], $result['values']);
-
-                if ($failure !== null) {
-                    $state = $this->store->updateState($configDir, static function (array $state) use ($media): array {
-                        unset($state['failures'][(string)$media['id']]);
-
-                        return $state;
-                    });
+                $cueIn = null;
+                if ($item['cue']) {
+                    [$state, $cueIn] = $this->analyseCue($configDir, $state, $media, $file, $settings, $maxOverlap, $now, $stats, $report, $station, $storageLocation);
                 }
-
-                if ($written) {
-                    $stats['analysed']++;
-                    $this->mediaListCache->clearCache($storageLocation);
-                    $message = sprintf(
-                        '%s : %s (%.1f LUFS%s, %.1f s)',
-                        $media['path'],
-                        self::describe($result['values']),
-                        $result['lufs'],
-                        $result['cross_found'] ? '' : ', aucun point de fondu trouvé',
-                        microtime(true) - $started
-                    );
-                    $report('Analysé : ' . $message);
-                    $this->logger->info('Traitement Fichiers : ' . $message, ['station' => $station->id, 'media' => $media['id']]);
-                } else {
-                    $report('Non enregistré (fichier modifié ou valeurs saisies entre-temps) : ' . $media['path']);
+                if ($item['intro'] && $fieldId !== null) {
+                    $state = $this->detectIntro($configDir, $state, $media, $file, $settings, $fieldId, $cueIn, $now, $stats, $report, $station, $storageLocation);
                 }
-            } catch (Throwable $e) {
-                $stats['failed']++;
-                $count = ($failure['count'] ?? 0) + 1;
-                $message = $e->getMessage();
-                $state = $this->store->updateState(
-                    $configDir,
-                    static function (array $state) use ($media, $count, $message, $now): array {
-                        $state['failures'][(string)$media['id']] = [
-                            'mtime' => $media['mtime'],
-                            'count' => $count,
-                            'next_at' => $now + self::RETRY_DELAY,
-                            'error' => $message,
-                            'path' => $media['path'],
-                        ];
-
-                        return $state;
-                    }
-                );
-                $final = $count >= self::MAX_ATTEMPTS;
-                $text = sprintf(
-                    'Traitement Fichiers : analyse impossible de %s (essai %d/%d%s) : %s',
-                    $media['path'],
-                    $count,
-                    self::MAX_ATTEMPTS,
-                    $final ? ', abandonné' : ', nouvel essai dans 24 h',
-                    $message
-                );
-                $report($text);
-                $this->logger->warning($text, ['station' => $station->id, 'media' => $media['id']]);
             } finally {
                 if ($temporary !== null) {
                     @unlink($temporary);
                 }
             }
         }
+    }
+
+    /** @return array{0: array, 1: ?float} The state, and the cue_in written (null if nothing written). */
+    private function analyseCue(
+        string $configDir,
+        array $state,
+        array $media,
+        string $file,
+        array $settings,
+        float $maxOverlap,
+        int $now,
+        array &$stats,
+        callable $report,
+        Station $station,
+        StorageLocation $storageLocation
+    ): array {
+        try {
+            $started = microtime(true);
+            $result = $this->analyzer->analyse($file, $settings, $maxOverlap, $media['length']);
+            $written = $this->finder->write($media['id'], $media['mtime'], $result['values']);
+            $state = $this->clearFailure($configDir, $state, 'failures', $media['id']);
+
+            if (!$written) {
+                $report('Non enregistré (fichier modifié ou valeurs saisies entre-temps) : ' . $media['path']);
+
+                return [$state, null];
+            }
+            $stats['analysed']++;
+            $this->mediaListCache->clearCache($storageLocation);
+            $message = sprintf(
+                '%s : %s (%.1f LUFS%s, %.1f s)',
+                $media['path'],
+                self::describe($result['values']),
+                $result['lufs'],
+                $result['cross_found'] ? '' : ', aucun point de fondu trouvé',
+                microtime(true) - $started
+            );
+            $report('Analysé : ' . $message);
+            $this->logger->info('Traitement Fichiers : ' . $message, ['station' => $station->id, 'media' => $media['id']]);
+
+            return [$state, $result['values']['cue_in']];
+        } catch (Throwable $e) {
+            return [$this->fail($configDir, $state, 'failures', $media, $e->getMessage(), $now, $stats, $report, $station), null];
+        }
+    }
+
+    private function detectIntro(
+        string $configDir,
+        array $state,
+        array $media,
+        string $file,
+        array $settings,
+        int $fieldId,
+        ?float $cueIn,
+        int $now,
+        array &$stats,
+        callable $report,
+        Station $station,
+        StorageLocation $storageLocation
+    ): array {
+        try {
+            $onset = $this->introDetector->detect($file);
+            $state = $this->clearFailure($configDir, $state, 'intro_failures', $media['id']);
+            if ($onset === null) {
+                $stats['intro_none']++;
+                $report('Aucune voix trouvée dans les 45 premières secondes (intro_end laissé vide) : ' . $media['path']);
+
+                return $this->store->updateState($configDir, static function (array $state) use ($media): array {
+                    $state['intro_none'][(string)$media['id']] = $media['mtime'];
+
+                    return $state;
+                });
+            }
+
+            $introEnd = IntroDetector::introEnd($onset, (float)$settings['intro_margin'], $cueIn ?? $this->finder->cueIn($media['id']));
+            if (!$this->finder->writeIntroEnd($media['id'], $media['mtime'], $fieldId, $introEnd)) {
+                $report('intro_end non enregistré (fichier modifié ou valeur saisie entre-temps) : ' . $media['path']);
+
+                return $state;
+            }
+            $stats['intro']++;
+            $this->mediaListCache->clearCache($storageLocation);
+            $message = sprintf('%s : intro_end=%s (voix à %s s)', $media['path'], self::text($introEnd), self::text($onset));
+            $report('Intro : ' . $message);
+            $this->logger->info('Traitement Fichiers : ' . $message, ['station' => $station->id, 'media' => $media['id']]);
+        } catch (Throwable $e) {
+            $state = $this->fail($configDir, $state, 'intro_failures', $media, $e->getMessage(), $now, $stats, $report, $station);
+        }
+
+        return $state;
+    }
+
+    private function clearFailure(string $configDir, array $state, string $key, int $mediaId): array
+    {
+        if (!isset($state[$key][(string)$mediaId])) {
+            return $state;
+        }
+
+        return $this->store->updateState($configDir, static function (array $state) use ($key, $mediaId): array {
+            unset($state[$key][(string)$mediaId]);
+
+            return $state;
+        });
+    }
+
+    private function fail(
+        string $configDir,
+        array $state,
+        string $key,
+        array $media,
+        string $message,
+        int $now,
+        array &$stats,
+        callable $report,
+        Station $station
+    ): array {
+        $stats['failed']++;
+        $count = ($state[$key][(string)$media['id']]['count'] ?? 0) + 1;
+        $state = $this->store->updateState(
+            $configDir,
+            static function (array $state) use ($key, $media, $count, $message, $now): array {
+                $state[$key][(string)$media['id']] = [
+                    'mtime' => $media['mtime'],
+                    'count' => $count,
+                    'next_at' => $now + self::RETRY_DELAY,
+                    'error' => $message,
+                    'path' => $media['path'],
+                ];
+
+                return $state;
+            }
+        );
+        $text = sprintf(
+            'Traitement Fichiers : %s impossible pour %s (essai %d/%d%s) : %s',
+            $key === 'failures' ? 'analyse' : 'détection de l\'intro',
+            $media['path'],
+            $count,
+            self::MAX_ATTEMPTS,
+            $count >= self::MAX_ATTEMPTS ? ', abandonné' : ', nouvel essai dans 24 h',
+            $message
+        );
+        $report($text);
+        $this->logger->warning($text, ['station' => $station->id, 'media' => $media['id']]);
+
+        return $state;
     }
 
     /**
@@ -390,35 +521,55 @@ final class Processor
         return $temporary;
     }
 
-    /** Failures of files that were deleted, processed again or given values are forgotten. */
-    private function forgetObsoleteFailures(string $configDir, array $state): array
+    /**
+     * Forgets the failures (and the "no voice" marks) of files that were deleted, processed again
+     * by AzuraCast (new mtime) or given a value in the meantime.
+     */
+    private function forgetObsolete(string $configDir, array $state, ?int $introFieldId): array
     {
-        if ($state['failures'] === []) {
-            return $state;
-        }
-        $ids = array_map('intval', array_keys($state['failures']));
-        $rows = $this->sql->fetchAll(
-            'SELECT id, mtime, extra_metadata FROM station_media WHERE id IN (' . implode(',', $ids) . ')'
-        );
-        $current = [];
-        foreach ($rows as $row) {
-            if (MediaFinder::isEmpty($row['extra_metadata'] ?? null)) {
-                $current[(string)$row['id']] = (int)$row['mtime'];
+        $obsolete = ['failures' => [], 'intro_failures' => [], 'intro_none' => []];
+
+        if ($state['failures'] !== []) {
+            $ids = array_map('intval', array_keys($state['failures']));
+            $current = [];
+            foreach ($this->sql->fetchAll('SELECT id, mtime, extra_metadata FROM station_media WHERE id IN (' . implode(',', $ids) . ')') as $row) {
+                if (MediaFinder::isEmpty($row['extra_metadata'] ?? null)) {
+                    $current[(string)$row['id']] = (int)$row['mtime'];
+                }
+            }
+            foreach ($state['failures'] as $id => $failure) {
+                if (($current[(string)$id] ?? null) !== $failure['mtime']) {
+                    $obsolete['failures'][] = (string)$id;
+                }
             }
         }
-        $obsolete = [];
-        foreach ($state['failures'] as $id => $failure) {
-            if (($current[(string)$id] ?? null) !== $failure['mtime']) {
-                $obsolete[] = (string)$id;
+
+        // Without the intro field (deleted, or detection off), the intro marks are kept as they are.
+        if ($introFieldId !== null && ($state['intro_failures'] !== [] || $state['intro_none'] !== [])) {
+            $ids = array_map('intval', [...array_keys($state['intro_failures']), ...array_keys($state['intro_none'])]);
+            $status = $this->finder->introStatus($ids, $introFieldId);
+            $valid = static fn(string $id, int $mtime): bool => isset($status[$id]) && !$status[$id]['filled'] && $status[$id]['mtime'] === $mtime;
+            foreach ($state['intro_failures'] as $id => $failure) {
+                if (!$valid((string)$id, $failure['mtime'])) {
+                    $obsolete['intro_failures'][] = (string)$id;
+                }
+            }
+            foreach ($state['intro_none'] as $id => $mtime) {
+                if (!$valid((string)$id, $mtime)) {
+                    $obsolete['intro_none'][] = (string)$id;
+                }
             }
         }
-        if ($obsolete === []) {
+
+        if ($obsolete === ['failures' => [], 'intro_failures' => [], 'intro_none' => []]) {
             return $state;
         }
 
         return $this->store->updateState($configDir, static function (array $state) use ($obsolete): array {
-            foreach ($obsolete as $id) {
-                unset($state['failures'][$id]);
+            foreach ($obsolete as $key => $ids) {
+                foreach ($ids as $id) {
+                    unset($state[$key][$id]);
+                }
             }
 
             return $state;
@@ -450,9 +601,16 @@ final class Processor
     {
         $parts = [];
         foreach ($values as $key => $value) {
-            $parts[] = $key . '=' . rtrim(rtrim(sprintf('%.2F', $value), '0'), '.');
+            $parts[] = $key . '=' . self::text($value);
         }
 
         return implode(', ', $parts);
+    }
+
+    private static function text(float $value): string
+    {
+        $text = rtrim(rtrim(sprintf('%.2F', $value), '0'), '.');
+
+        return $text === '' || $text === '-0' ? '0' : $text;
     }
 }
