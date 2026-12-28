@@ -156,7 +156,8 @@ final class MediaFinder
      *
      * @param int[] $skipIds Files left aside (failed recently, or no voice found).
      *
-     * @return list<array{id: int, path: string, length: float, size: int, mtime: int, uploaded_at: int}>
+     * @return list<array{id: int, path: string, length: float, size: int, mtime: int, uploaded_at: int,
+     *     artist: string, title: string, album: string}>
      */
     public function introCandidates(
         int $storageLocationId,
@@ -179,9 +180,13 @@ final class MediaFinder
                 'size' => (int)$row['size'],
                 'mtime' => (int)$row['mtime'],
                 'uploaded_at' => (int)$row['uploaded_at'],
+                'artist' => (string)($row['artist'] ?? ''),
+                'title' => (string)($row['title'] ?? ''),
+                'album' => (string)($row['album'] ?? ''),
             ],
             $this->sql->fetchAll(
-                'SELECT sm.id, sm.path, sm.length, sm.size, sm.mtime, sm.uploaded_at FROM station_media sm WHERE '
+                'SELECT sm.id, sm.path, sm.length, sm.size, sm.mtime, sm.uploaded_at, sm.artist, sm.title, sm.album'
+                . ' FROM station_media sm WHERE '
                 . implode(' AND ', $where) . ' ORDER BY sm.uploaded_at ASC, sm.id ASC LIMIT ' . max(1, $limit),
                 $params
             )

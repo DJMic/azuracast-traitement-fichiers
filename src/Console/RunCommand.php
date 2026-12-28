@@ -38,9 +38,10 @@ final class RunCommand extends Command
         });
         if ($stats['skipped'] === '') {
             $io->success(sprintf(
-                'Points de cue : %d fichier(s). Fin d\'intro : %d fichier(s), %d sans voix trouvée. %d échec(s), %d en attente.',
+                'Points de cue : %d fichier(s). Fin d\'intro : %d fichier(s) (dont %d par LRCLIB), %d sans voix. %d échec(s), %d en attente.',
                 $stats['analysed'],
                 $stats['intro'],
+                $stats['intro_lrclib'],
                 $stats['intro_none'],
                 $stats['failed'],
                 $stats['waiting']

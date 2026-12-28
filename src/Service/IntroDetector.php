@@ -9,20 +9,29 @@ use RuntimeException;
 /**
  * Estimates where the instrumental intro of a song ends, i.e. where the voice starts.
  *
- * Same acoustic heuristic as MCast (backend/src/Service/Media/IntroDetectorService.php), applied
- * from the very beginning of the file (not from cue_in):
- *  - the first 45 s, restricted to the voice band (280-3400 Hz), at 16 kHz;
+ * Fallback used when LRCLIB has no synchronized lyrics for the song. Acoustic heuristic based on
+ * MCast's (backend/src/Service/Media/IntroDetectorService.php), applied from the very beginning of
+ * the file (not from cue_in):
+ *  - the first 75 s, restricted to the voice band (280-3400 Hz), at 16 kHz;
  *  - 0.25 s windows: RMS of the centre ("mid", where the lead voice usually is), RMS of the sides
  *    ("side", where wide instruments are) and zero-crossing rate of the centre;
- *  - a "probable voice" score per window, a threshold drawn from the track itself, and the voice
- *    starts at the first run of 4 windows (1 s) above it.
+ *  - a "probable voice" score per window and a threshold drawn from the track itself (as MCast);
+ *  - unlike MCast (one second above the threshold is enough), the voice starts where it is present
+ *    in at least 70 % of the next 5 seconds.
  * The measures are made by FFmpeg itself (filters pan + astats), not sample by sample in a script.
  *
  * It is an estimate: a solo instrument mixed in the centre (sax, guitar, synth) can pass for a voice.
  */
 final class IntroDetector
 {
-    public const float ANALYSED_SECONDS = 45.0;
+    public const float ANALYSED_SECONDS = 75.0;
+
+    /**
+     * The voice "really" starts where it is present in at least 70 % of the next 5 seconds: short
+     * appearances (a shout, a sung word, a centred instrument for a moment) are ignored.
+     */
+    public const float SUSTAIN_SECONDS = 5.0;
+    public const float SUSTAIN_RATIO = 0.7;
     public const float WINDOW = 0.25;
 
     /** Files shorter than this (jingles, sweepers) get no intro detection. */
@@ -35,8 +44,8 @@ final class IntroDetector
     private ?array $niceWrapper = null;
 
     /**
-     * Time (seconds from the start of the file) where the voice starts, or null when no voice was
-     * found in the first 45 s (instrumental track, very long intro, very quiet file).
+     * Time (seconds from the start of the file) where the voice starts, or null when no sustained
+     * voice was found in the first 75 s (instrumental track, very long intro, very quiet file).
      */
     public function detect(string $file): ?float
     {
@@ -114,7 +123,7 @@ final class IntroDetector
     }
 
     /**
-     * The heuristic itself (no I/O), as in MCast, without its safety margin and rounding.
+     * The heuristic itself (no I/O): score and threshold as in MCast, sustained-voice rule of the plugin.
      *
      * @param list<array{mid: float, side: float, zcr: float}> $windows
      *
@@ -160,21 +169,20 @@ final class IntroDetector
         $p75 = $rest === [] ? 0.35 : $rest[(int)(count($rest) * 0.75)];
         $threshold = max(0.28, min(0.55, max($p75 * 0.72, $baseline * 1.45)));
 
-        // Voice right from the start of the sound: no intro.
-        if ($baseline >= max(0.42, $p75 * 0.85)) {
-            return $audioStart * self::WINDOW;
-        }
-
-        // First run of 4 windows (1 s) above the threshold.
-        $run = 0;
+        // First window above the threshold that opens a sustained voice: at least 70 % of the
+        // windows of the next 5 s above the threshold (fewer at the end of the analysed part).
+        $span = (int)round(self::SUSTAIN_SECONDS / self::WINDOW);
         for ($i = $audioStart; $i < $count; $i++) {
-            if ($scores[$i] >= $threshold) {
-                $run++;
-                if ($run >= 4) {
-                    return ($i - 3) * self::WINDOW;
-                }
-            } else {
-                $run = 0;
+            if ($scores[$i] < $threshold) {
+                continue;
+            }
+            $windows = array_slice($scores, $i, $span);
+            if (count($windows) < 8) {
+                break; // less than 2 s left: not enough to judge
+            }
+            $above = count(array_filter($windows, static fn(float $score): bool => $score >= $threshold));
+            if ($above >= self::SUSTAIN_RATIO * count($windows)) {
+                return $i * self::WINDOW;
             }
         }
 

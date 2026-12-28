@@ -1,5 +1,13 @@
 # Changements
 
+## 1.5.0
+
+- **Fin de l'intro d'après les paroles synchronisées de LRCLIB** (base gratuite et ouverte, sans clé) : début du chant = première ligne de vraies paroles, les vocalises (« la la la », « oh oh », « yeah »…), chœurs entre parenthèses, crédits et titre à 0:00 étant ignorés. Paroles retenues seulement si leur durée correspond au fichier à 2 s près. Titre instrumental : champ laissé vide. LRCLIB indisponible : nouvel essai une heure plus tard, trois fois au plus. Interrupteur dans l'onglet (activé par défaut). Seuls l'artiste, le titre, l'album et la durée sont envoyés.
+- **Analyse du son améliorée** quand le titre n'est pas dans LRCLIB : 75 s analysées au lieu de 45, et le chant commence là où la voix est présente presque sans interruption pendant 5 s ; les apparitions brèves sont ignorées.
+- **Marge par défaut : 0,5 s** (au lieu de 0,8 s). Une marge déjà enregistrée dans l'onglet est conservée.
+- `traitement-fichiers:analyser` affiche côte à côte le résultat de LRCLIB et celui de l'analyse du son.
+- Un fichier qui a déjà ses points de cue et dont LRCLIB donne l'intro n'est plus téléchargé.
+
 ## 1.4.0
 
 - **Détection de la fin de l'intro**, enregistrée dans le champ personnalisé `intro_end` : début de la voix (méthode de MCast, analysée par FFmpeg depuis le début du fichier) moins une marge réglable (0,8 s par défaut), arrondi au dixième vers le bas, jamais avant le cue_in. Activable séparément. Champ laissé vide si aucune voix n'est trouvée dans les 45 premières secondes. Fichiers de moins de 60 s, de plus de 8 minutes et des répertoires exclus ignorés. Une valeur existante n'est jamais remplacée.

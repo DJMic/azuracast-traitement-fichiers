@@ -337,12 +337,24 @@ function mount(document, window, basePath) {
                 h(document, "label", {class: "form-check-label", for: "tf-intro_enabled"},
                     "Détecter la fin de l'intro et l'enregistrer dans le champ personnalisé « intro_end »")),
             h(document, "p", {class: "form-text mt-0"},
-                `Le plugin cherche le début de la voix dans les ${formatNumber(intro.analysed_seconds)} premières secondes du fichier `
-                + "(depuis le début du fichier, pas depuis le cue_in) : voix au centre du mixage, dans la bande des fréquences "
-                + "de la voix, pendant au moins une seconde. intro_end = début de la voix − la marge, arrondi au dixième vers le bas, "
-                + "jamais avant le cue_in. Si aucune voix n'est trouvée, le champ reste vide. "
-                + `Les fichiers de moins de ${formatNumber(intro.min_duration)} secondes ne sont pas analysés. `
-                + "C'est une estimation : un instrument soliste au centre peut passer pour une voix."),
+                "intro_end indique le moment où l'interprète commence à chanter, moins la marge, arrondi au dixième "
+                + "vers le bas, jamais avant le cue_in. Les fichiers de moins de "
+                + `${formatNumber(intro.min_duration)} secondes ne sont pas analysés.`),
+            h(document, "div", {class: "form-check form-switch mb-2"},
+                h(document, "input", {class: "form-check-input", type: "checkbox", role: "switch", id: "tf-intro_lrclib", checked: s.intro_lrclib}),
+                h(document, "label", {class: "form-check-label", for: "tf-intro_lrclib"},
+                    "Chercher d'abord les paroles synchronisées dans LRCLIB (lrclib.net)")),
+            h(document, "p", {class: "form-text mt-0"},
+                "Base de paroles gratuite et ouverte. Seuls l'artiste, le titre, l'album et la durée sont envoyés ; "
+                + "les paroles ne sont retenues que si leur durée correspond au fichier à 2 s près. Le chant commence "
+                + "à la première ligne de vraies paroles : les vocalises (« la la la », « oh oh », « yeah »…) sont "
+                + "ignorées. Un titre marqué instrumental garde un intro_end vide."),
+            h(document, "p", {class: "form-text mt-0"},
+                `Titre introuvable dans LRCLIB : analyse du son sur les ${formatNumber(intro.analysed_seconds)} premières `
+                + "secondes du fichier (depuis le début du fichier, pas depuis le cue_in). La voix commence là où elle est "
+                + "présente presque sans interruption pendant 5 secondes, au centre du mixage et dans la bande des "
+                + "fréquences de la voix ; les apparitions brèves sont ignorées. C'est une estimation : des « la la la » "
+                + "chantés longtemps ou un instrument soliste au centre peuvent passer pour le chant."),
             h(document, "div", {class: "row g-3"},
                 h(document, "div", {class: "col-md-4"},
                     h(document, "label", {class: "form-label", for: "tf-intro_margin"}, "Marge avant la voix"),
@@ -350,7 +362,7 @@ function mount(document, window, basePath) {
                         h(document, "input", {id: "tf-intro_margin", class: "form-control", type: "number", step: "0.1",
                             min, max, value: s.intro_margin, inputmode: "decimal", required: true}),
                         h(document, "span", {class: "input-group-text"}, "s")),
-                    h(document, "div", {class: "form-text"}, "Retirée du début de la voix, pour ne pas empiéter sur le chant. Par défaut : 0,8 s."))));
+                    h(document, "div", {class: "form-text"}, "Retirée du début du chant. Par défaut : 0,5 s."))));
     }
 
     function render() {
@@ -475,8 +487,8 @@ function mount(document, window, basePath) {
         }
         if (introOn && intro.none > 0) {
             lines.push(h(document, "p", {class: "mt-3 mb-0 text-body-secondary"},
-                `${plural(intro.none, "fichier", "fichiers")} sans voix trouvée dans les ${formatNumber(intro.analysed_seconds)} premières secondes : `
-                + "intro_end laissé vide (à compléter à la main si nécessaire)."));
+                `${plural(intro.none, "fichier", "fichiers")} sans chant trouvé (instrumental selon LRCLIB, ou aucune voix continue `
+                + `dans les ${formatNumber(intro.analysed_seconds)} premières secondes) : intro_end laissé vide, à compléter à la main si nécessaire.`));
         }
         const failed = state.failed + (introOn ? intro.failed : 0);
         if (failed > 0) {
@@ -523,6 +535,7 @@ function mount(document, window, basePath) {
             enabled: pane.querySelector("#tf-enabled").checked,
             cue_enabled: pane.querySelector("#tf-cue_enabled").checked,
             intro_enabled: pane.querySelector("#tf-intro_enabled").checked,
+            intro_lrclib: pane.querySelector("#tf-intro_lrclib").checked,
             intro_margin: margin,
             ...values,
             excluded_folders: [...pane.querySelectorAll(".tf-excluded:checked:not(:disabled)")].map((input) => input.value),

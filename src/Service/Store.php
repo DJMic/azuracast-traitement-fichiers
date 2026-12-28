@@ -73,7 +73,26 @@ final class Store
             // Files where no voice was found: intro_end left empty, not analysed again unless
             // AzuraCast processes the file again (id => mtime).
             'intro_none' => $none,
+            // LRCLIB could not answer (network, rate limit): asked again later (id => [mtime, count, next_at]).
+            'lrclib_wait' => self::waits($state['lrclib_wait'] ?? []),
         ];
+    }
+
+    /** @return array<string, array{mtime: int, count: int, next_at: int}> */
+    private static function waits(mixed $list): array
+    {
+        $waits = [];
+        foreach ((array)$list as $id => $wait) {
+            if (is_array($wait) && ctype_digit((string)$id)) {
+                $waits[(string)$id] = [
+                    'mtime' => (int)($wait['mtime'] ?? 0),
+                    'count' => max(1, (int)($wait['count'] ?? 1)),
+                    'next_at' => (int)($wait['next_at'] ?? 0),
+                ];
+            }
+        }
+
+        return $waits;
     }
 
     /** @return array<string, array{mtime: int, count: int, next_at: int, error: string, path: string}> */

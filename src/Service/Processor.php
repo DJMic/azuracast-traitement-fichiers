@@ -50,6 +50,13 @@ final class Processor
 
     private readonly Sql $sql;
 
+    /** LRCLIB is not asked again before this time (after a rate limit or an outage). */
+    private int $lrclibPausedUntil = 0;
+
+    /** An LRCLIB outage postpones a file this long, at most LRCLIB_ATTEMPTS times, then the audio is used. */
+    private const int LRCLIB_RETRY_DELAY = 3600;
+    private const int LRCLIB_ATTEMPTS = 3;
+
     public function __construct(
         private readonly ReloadableEntityManagerInterface $em,
         private readonly StorageLocationRepository $storageLocationRepo,
@@ -59,6 +66,7 @@ final class Processor
         private readonly LoggerInterface $logger,
         private readonly Analyzer $analyzer,
         private readonly IntroDetector $introDetector,
+        private readonly Lrclib $lrclib,
         private readonly Store $store,
         ?Sql $sql = null
     ) {
@@ -76,13 +84,13 @@ final class Processor
     /**
      * @param ?callable(string): void $report Progress messages (console command).
      *
-     * @return array{analysed: int, intro: int, intro_none: int, failed: int, waiting: int, skipped: string}
+     * @return array{analysed: int, intro: int, intro_lrclib: int, intro_none: int, failed: int, waiting: int, skipped: string}
      */
     public function run(int $budget = self::BUDGET_SECONDS, ?callable $report = null): array
     {
         $report ??= static function (string $message): void {
         };
-        $stats = ['analysed' => 0, 'intro' => 0, 'intro_none' => 0, 'failed' => 0, 'waiting' => 0, 'skipped' => ''];
+        $stats = ['analysed' => 0, 'intro' => 0, 'intro_lrclib' => 0, 'intro_none' => 0, 'failed' => 0, 'waiting' => 0, 'skipped' => ''];
 
         $queued = $this->queueManager->getQueueCount(QueueNames::SlowMedia);
         if ($queued > 0) {
@@ -190,12 +198,15 @@ final class Processor
         return $ids;
     }
 
-    /** @return int[] Files left aside by the intro detection (failed recently, or no voice found). */
+    /** @return int[] Files left aside by the intro detection (failed recently, no voice, LRCLIB to ask again later). */
     public static function introSkipIds(array $state, int $now): array
     {
+        $later = array_keys(array_filter($state['lrclib_wait'], static fn(array $wait): bool => $wait['next_at'] > $now));
+
         return array_values(array_unique([
             ...self::blockedIds($state, $now, 'intro_failures'),
             ...array_map('intval', array_keys($state['intro_none'])),
+            ...array_map('intval', $later),
         ]));
     }
 
@@ -229,6 +240,8 @@ final class Processor
         }
         foreach ($introCandidates as $media) {
             $work[$media['id']] ??= ['media' => $media, 'cue' => false, 'intro' => false];
+            // The intro candidate carries more (artist, title, album for LRCLIB): it is the one kept.
+            $work[$media['id']]['media'] = $media;
             $work[$media['id']]['intro'] = true;
         }
         uasort($work, static fn(array $a, array $b): int => [$a['media']['uploaded_at'], $a['media']['id']] <=> [$b['media']['uploaded_at'], $b['media']['id']]);
@@ -257,14 +270,30 @@ final class Processor
             $media = $item['media'];
             $temporary = null;
             try {
+                // 1. LRCLIB first: if it answers, the intro needs no audio analysis (and the file is
+                //    not even downloaded when its cue points are already there).
+                $lyrics = null;
+                if ($item['intro'] && $settings['intro_lrclib']) {
+                    [$state, $lyrics] = $this->lookupLyrics($configDir, $state, $media, $now, $report, $station);
+                }
+                $introWithAudio = $item['intro'] && ($lyrics === null || $lyrics['kind'] === 'none');
+                if (!$item['cue'] && !$introWithAudio) {
+                    if ($item['intro'] && in_array($lyrics['kind'], ['start', 'instrumental'], true)) {
+                        $state = $this->detectIntro($configDir, $state, $media, null, $settings, $fieldId, null, $lyrics, $now, $stats, $report, $station, $storageLocation);
+                    }
+                    continue;
+                }
+
+                // 2. The audio file (one copy for both analyses).
                 try {
                     $file = $this->localFile($fs, $isLocal, $media, $temporary);
                 } catch (Throwable $e) {
-                    // Unreadable on the storage: a failure for each analysis it needed.
-                    foreach (['cue' => 'failures', 'intro' => 'intro_failures'] as $need => $key) {
-                        if ($item[$need]) {
-                            $state = $this->fail($configDir, $state, $key, $media, $e->getMessage(), $now, $stats, $report, $station);
-                        }
+                    // Unreadable on the storage: a failure for each analysis that needed it.
+                    if ($item['cue']) {
+                        $state = $this->fail($configDir, $state, 'failures', $media, $e->getMessage(), $now, $stats, $report, $station);
+                    }
+                    if ($introWithAudio) {
+                        $state = $this->fail($configDir, $state, 'intro_failures', $media, $e->getMessage(), $now, $stats, $report, $station);
                     }
                     continue;
                 }
@@ -278,8 +307,8 @@ final class Processor
                 if ($item['cue']) {
                     [$state, $cueIn] = $this->analyseCue($configDir, $state, $media, $file, $settings, $maxOverlap, $now, $stats, $report, $station, $storageLocation);
                 }
-                if ($item['intro'] && $fieldId !== null) {
-                    $state = $this->detectIntro($configDir, $state, $media, $file, $settings, $fieldId, $cueIn, $now, $stats, $report, $station, $storageLocation);
+                if ($item['intro'] && $fieldId !== null && ($lyrics === null || $lyrics['kind'] !== 'later')) {
+                    $state = $this->detectIntro($configDir, $state, $media, $file, $settings, $fieldId, $cueIn, $lyrics, $now, $stats, $report, $station, $storageLocation);
                 }
             } finally {
                 if ($temporary !== null) {
@@ -287,6 +316,76 @@ final class Processor
                 }
             }
         }
+    }
+
+    /**
+     * Asks LRCLIB for the start of the singing.
+     *
+     * @return array{0: array, 1: array{kind: string, start: ?float, line: ?string}} The state, and
+     *     kind = "start" (found), "instrumental", "none" (not found: use the audio) or "later"
+     *     (LRCLIB unavailable: ask again in an hour, three times at most, then use the audio).
+     */
+    private function lookupLyrics(string $configDir, array $state, array $media, int $now, callable $report, Station $station): array
+    {
+        $id = (string)$media['id'];
+        if (trim($media['artist']) === '' || trim($media['title']) === '') {
+            return [$state, ['kind' => 'none', 'start' => null, 'line' => null]]; // nothing to look up
+        }
+        $wait = $state['lrclib_wait'][$id] ?? null;
+        $tries = $wait !== null && $wait['mtime'] === $media['mtime'] ? $wait['count'] : 0;
+
+        if ($this->lrclibPausedUntil > time()) {
+            // LRCLIB already refused during this pass: this file waits for the next one (no count).
+            return [$state, ['kind' => $tries >= self::LRCLIB_ATTEMPTS ? 'none' : 'later', 'start' => null, 'line' => null]];
+        }
+
+        try {
+            $result = $this->lrclib->lookup($media['artist'], $media['title'], $media['album'], $media['length']);
+        } catch (LrclibUnavailable $e) {
+            $this->lrclibPausedUntil = time() + max(60, $e->retryAfter);
+            $tries++;
+            if ($tries >= self::LRCLIB_ATTEMPTS) {
+                $report('LRCLIB indisponible (3e essai) : analyse audio à la place pour ' . $media['path']);
+                $state = $this->clearWait($configDir, $state, $id);
+
+                return [$state, ['kind' => 'none', 'start' => null, 'line' => null]];
+            }
+            $report('LRCLIB indisponible : nouvel essai dans une heure pour ' . $media['path'] . ' (' . $e->getMessage() . ')');
+            $state = $this->store->updateState($configDir, static function (array $state) use ($id, $media, $tries, $now): array {
+                $state['lrclib_wait'][$id] = ['mtime' => $media['mtime'], 'count' => $tries, 'next_at' => $now + self::LRCLIB_RETRY_DELAY];
+
+                return $state;
+            });
+
+            return [$state, ['kind' => 'later', 'start' => null, 'line' => null]];
+        } catch (Throwable $e) {
+            $this->logger->warning('Traitement Fichiers : LRCLIB : ' . $e->getMessage(), ['station' => $station->id, 'media' => $media['id']]);
+            $result = ['found' => false];
+        }
+
+        $state = $this->clearWait($configDir, $state, $id);
+        if (!$result['found']) {
+            return [$state, ['kind' => 'none', 'start' => null, 'line' => null]];
+        }
+
+        return [$state, [
+            'kind' => $result['instrumental'] ? 'instrumental' : 'start',
+            'start' => $result['start'],
+            'line' => $result['line'],
+        ]];
+    }
+
+    private function clearWait(string $configDir, array $state, string $id): array
+    {
+        if (!isset($state['lrclib_wait'][$id])) {
+            return $state;
+        }
+
+        return $this->store->updateState($configDir, static function (array $state) use ($id): array {
+            unset($state['lrclib_wait'][$id]);
+
+            return $state;
+        });
     }
 
     /** @return array{0: array, 1: ?float} The state, and the cue_in written (null if nothing written). */
@@ -333,14 +432,21 @@ final class Processor
         }
     }
 
+    /**
+     * End of the intro: from LRCLIB's lyrics when they were found, otherwise from the audio.
+     *
+     * @param ?string $file Local copy of the file (null when LRCLIB answered and no download was needed).
+     * @param ?array{kind: string, start: ?float, line: ?string} $lyrics LRCLIB's answer, if asked.
+     */
     private function detectIntro(
         string $configDir,
         array $state,
         array $media,
-        string $file,
+        ?string $file,
         array $settings,
         int $fieldId,
         ?float $cueIn,
+        ?array $lyrics,
         int $now,
         array &$stats,
         callable $report,
@@ -348,11 +454,28 @@ final class Processor
         StorageLocation $storageLocation
     ): array {
         try {
-            $onset = $this->introDetector->detect($file);
+            $kind = $lyrics['kind'] ?? 'none';
+            if ($kind === 'start') {
+                $onset = (float)$lyrics['start'];
+                $source = 'LRCLIB';
+            } elseif ($kind === 'instrumental') {
+                $onset = null;
+                $source = 'LRCLIB';
+            } else {
+                if ($file === null) {
+                    return $state;
+                }
+                $onset = $this->introDetector->detect($file);
+                $source = 'audio';
+            }
             $state = $this->clearFailure($configDir, $state, 'intro_failures', $media['id']);
+
             if ($onset === null) {
                 $stats['intro_none']++;
-                $report('Aucune voix trouvée dans les 45 premières secondes (intro_end laissé vide) : ' . $media['path']);
+                $report(($source === 'LRCLIB'
+                    ? 'Titre instrumental selon LRCLIB'
+                    : sprintf('Aucune voix trouvée dans les %d premières secondes', (int)IntroDetector::ANALYSED_SECONDS))
+                    . ' (intro_end laissé vide) : ' . $media['path']);
 
                 return $this->store->updateState($configDir, static function (array $state) use ($media): array {
                     $state['intro_none'][(string)$media['id']] = $media['mtime'];
@@ -368,8 +491,17 @@ final class Processor
                 return $state;
             }
             $stats['intro']++;
+            if ($source === 'LRCLIB') {
+                $stats['intro_lrclib']++;
+            }
             $this->mediaListCache->clearCache($storageLocation);
-            $message = sprintf('%s : intro_end=%s (voix à %s s)', $media['path'], self::text($introEnd), self::text($onset));
+            $message = sprintf(
+                '%s : intro_end=%s (chant à %s s, %s)',
+                $media['path'],
+                self::text($introEnd),
+                self::text($onset),
+                $source === 'LRCLIB' ? 'paroles LRCLIB' : 'analyse audio'
+            );
             $report('Intro : ' . $message);
             $this->logger->info('Traitement Fichiers : ' . $message, ['station' => $station->id, 'media' => $media['id']]);
         } catch (Throwable $e) {
@@ -527,7 +659,7 @@ final class Processor
      */
     private function forgetObsolete(string $configDir, array $state, ?int $introFieldId): array
     {
-        $obsolete = ['failures' => [], 'intro_failures' => [], 'intro_none' => []];
+        $obsolete = ['failures' => [], 'intro_failures' => [], 'intro_none' => [], 'lrclib_wait' => []];
 
         if ($state['failures'] !== []) {
             $ids = array_map('intval', array_keys($state['failures']));
@@ -545,8 +677,8 @@ final class Processor
         }
 
         // Without the intro field (deleted, or detection off), the intro marks are kept as they are.
-        if ($introFieldId !== null && ($state['intro_failures'] !== [] || $state['intro_none'] !== [])) {
-            $ids = array_map('intval', [...array_keys($state['intro_failures']), ...array_keys($state['intro_none'])]);
+        if ($introFieldId !== null && ($state['intro_failures'] !== [] || $state['intro_none'] !== [] || $state['lrclib_wait'] !== [])) {
+            $ids = array_map('intval', [...array_keys($state['intro_failures']), ...array_keys($state['intro_none']), ...array_keys($state['lrclib_wait'])]);
             $status = $this->finder->introStatus($ids, $introFieldId);
             $valid = static fn(string $id, int $mtime): bool => isset($status[$id]) && !$status[$id]['filled'] && $status[$id]['mtime'] === $mtime;
             foreach ($state['intro_failures'] as $id => $failure) {
@@ -559,9 +691,14 @@ final class Processor
                     $obsolete['intro_none'][] = (string)$id;
                 }
             }
+            foreach ($state['lrclib_wait'] as $id => $wait) {
+                if (!$valid((string)$id, $wait['mtime'])) {
+                    $obsolete['lrclib_wait'][] = (string)$id;
+                }
+            }
         }
 
-        if ($obsolete === ['failures' => [], 'intro_failures' => [], 'intro_none' => []]) {
+        if ($obsolete === ['failures' => [], 'intro_failures' => [], 'intro_none' => [], 'lrclib_wait' => []]) {
             return $state;
         }
 

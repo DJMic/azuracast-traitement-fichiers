@@ -52,7 +52,9 @@ final class Settings
             'activated_at' => 0,
             // End of the intro, written in the custom field "intro_end".
             'intro_enabled' => false,
-            'intro_margin' => 0.8,
+            // Look the start of the singing up in LRCLIB's synchronized lyrics first.
+            'intro_lrclib' => true,
+            'intro_margin' => 0.5,
             // Time the intro detection was first turned on (same rule as activated_at).
             'intro_activated_at' => 0,
         ];
@@ -73,6 +75,7 @@ final class Settings
         $settings['activated_at'] = max(0, (int)($data['activated_at'] ?? 0));
         $settings['cue_enabled'] = (bool)($data['cue_enabled'] ?? true);
         $settings['intro_enabled'] = (bool)($data['intro_enabled'] ?? false);
+        $settings['intro_lrclib'] = (bool)($data['intro_lrclib'] ?? true);
         $margin = $data['intro_margin'] ?? null;
         [$min, $max] = self::INTRO_MARGIN_LIMITS;
         if (is_numeric($margin) && (float)$margin >= $min && (float)$margin <= $max) {
@@ -121,6 +124,7 @@ final class Settings
 
         $settings['cue_enabled'] = filter_var($input['cue_enabled'] ?? true, FILTER_VALIDATE_BOOL);
         $settings['intro_enabled'] = filter_var($input['intro_enabled'] ?? false, FILTER_VALIDATE_BOOL);
+        $settings['intro_lrclib'] = filter_var($input['intro_lrclib'] ?? true, FILTER_VALIDATE_BOOL);
         $raw = $input['intro_margin'] ?? $settings['intro_margin'];
         $raw = is_string($raw) ? str_replace(',', '.', trim($raw)) : $raw;
         [$min, $max] = self::INTRO_MARGIN_LIMITS;

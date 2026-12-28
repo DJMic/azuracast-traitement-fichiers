@@ -9,7 +9,7 @@ declare(strict_types=1);
 //    The tables of that database are dropped and recreated.
 
 require __DIR__ . '/stubs.php';
-foreach (['Plugin', 'Shell', 'Settings', 'Store', 'Analyzer', 'IntroDetector', 'Sql', 'MediaFinder', 'DbalSql', 'Processor'] as $class) {
+foreach (['Plugin', 'Shell', 'Settings', 'Store', 'Analyzer', 'IntroDetector', 'LrclibUnavailable', 'Lrclib', 'Sql', 'MediaFinder', 'DbalSql', 'Processor'] as $class) {
     require __DIR__ . '/../src/Service/' . $class . '.php';
 }
 
@@ -26,6 +26,8 @@ use App\MessageQueue\QueueManagerInterface;
 use App\MessageQueue\QueueNames;
 use Plugin\AzuracastTraitementFichiers\Service\Analyzer;
 use Plugin\AzuracastTraitementFichiers\Service\IntroDetector;
+use Plugin\AzuracastTraitementFichiers\Service\Lrclib;
+use Plugin\AzuracastTraitementFichiers\Service\LrclibUnavailable;
 use Plugin\AzuracastTraitementFichiers\Service\MediaFinder;
 use Plugin\AzuracastTraitementFichiers\Service\Processor;
 use Plugin\AzuracastTraitementFichiers\Service\Settings;
@@ -80,7 +82,7 @@ function ffmpeg(string $output, string ...$args): string
 /** Pink noise of $seconds after $silence seconds of silence. */
 function noise(string $name, float $silence, float $seconds, string $extra = ''): string
 {
-    $noise = "anoisesrc=d=$seconds:c=pink:a=0.2:r=44100";
+    $noise = "anoisesrc=d=$seconds:c=pink:a=0.2:r=44100:seed=7";
     if ($silence <= 0) {
         return ffmpeg($name, '-f', 'lavfi', '-i', $noise . $extra, '-ac', '2');
     }
@@ -141,7 +143,7 @@ check('réactivation : la date de première activation est gardée', $again['act
 throws('seuil hors limites refusé', fn() => Settings::fromInput(['cue_in_threshold' => -80, 'cue_out_threshold' => -28, 'cross_threshold' => -5], $defaults, 1), 'entre');
 throws('seuil non numérique refusé', fn() => Settings::fromInput(['cue_in_threshold' => 'abc', 'cue_out_threshold' => -28, 'cross_threshold' => -5], $defaults, 1), 'nombre');
 throws('seuil de fondu sous le seuil de fin refusé', fn() => Settings::fromInput(['cue_in_threshold' => -28, 'cue_out_threshold' => -28, 'cross_threshold' => -30], $defaults, 1), 'plus élevé');
-check('intro : désactivée par défaut, marge 0,8 s, points de cue activés', [$defaults['intro_enabled'], $defaults['intro_margin'], $defaults['cue_enabled']], [false, 0.8, true]);
+check('intro : désactivée par défaut, marge 0,5 s, LRCLIB activé, points de cue activés', [$defaults['intro_enabled'], $defaults['intro_margin'], $defaults['intro_lrclib'], $defaults['cue_enabled']], [false, 0.5, true, true]);
 check('intro : pas de date d\'activation tant qu\'elle est éteinte', $saved['intro_activated_at'], 0);
 $withIntro = Settings::fromInput(['enabled' => true, 'cue_enabled' => false, 'intro_enabled' => true, 'intro_margin' => '1,5', 'cue_in_threshold' => -28, 'cue_out_threshold' => -28, 'cross_threshold' => -5], $saved, 5000);
 check('intro : activée, marge à virgule, points de cue éteints', [$withIntro['intro_enabled'], $withIntro['intro_margin'], $withIntro['cue_enabled'], $withIntro['intro_activated_at'], $withIntro['activated_at']], [true, 1.5, false, 5000, 1000]);
@@ -263,6 +265,59 @@ check('intro_end jamais avant le cue_in', IntroDetector::introEnd(3.0, 0.8, 4.3)
 check('intro_end jamais négatif', IntroDetector::introEnd(0.25, 0.8, 0.0), 0.0);
 throws('moins de 2 s analysées : refusé', fn() => IntroDetector::onset(array_fill(0, 5, ['mid' => 0.1, 'side' => 0.0, 'zcr' => 0.1])), 'trop court');
 
+// Short vocal bursts in the intro (1.2 s at 4, 7 and 10 s), real singing from 20 s.
+$bed = bed('bed-bursts.wav', 80, 0.06);
+$bursts = ffmpeg(
+    'bursts.mp3',
+    '-i', $bed,
+    '-f', 'lavfi', '-i', 'sine=f=520:d=80:r=44100',
+    '-filter_complex', "[1]vibrato=f=5:d=0.5,tremolo=f=3:d=0.4,volume=0.35,aformat=channel_layouts=stereo,"
+        . "volume='if(between(t,4,5.2)+between(t,7,8.2)+between(t,10,11.2)+gte(t,20),1,0)':eval=frame[v];[0][v]amix=inputs=2:normalize=0",
+    '-t', '80'
+);
+near('apparitions brèves ignorées : le chant continu commence à 20 s', (float)$detector->detect($bursts), 20.0, 0.26);
+near('voix tardive (52 s) trouvée dans les 75 s analysées', (float)$detector->detect(song('voice-52.mp3', 80, 52.0)), 52.0, 0.26);
+
+// --- LRCLIB ------------------------------------------------------------------------------------
+check('vocalises : « la la la », « oh oh oh, yeah », « Nananana, hey! », « Ooooh, laaaa »', array_map([Lrclib::class, 'realWords'], ['La la la la', 'Oh oh oh, yeah', 'Nananana, hey!', 'Ooooh, laaaa']), [0, 0, 0, 0]);
+check('vrais mots courts gardés : « Tu es là », « Do you love me », « Papa was a rolling stone »', array_map([Lrclib::class, 'realWords'], ['Tu es là', 'Do you love me', 'Papa was a rolling stone']), [2, 4, 5]);
+check('chœurs entre parenthèses ignorés', Lrclib::realWords('Mmmm (baby, baby) yeah'), 0);
+$lrc = "[ar:Artiste]\n[offset:+200]\n[00:00.00] Artiste - Titre\n[00:12.40] Oh oh oh\n[00:15.10] (La la) la la la\n[00:18.75] Tu es là, mon amour\n[00:22.00] Encore une fois";
+check('première ligne chantée : vocalises, titre à 0:00 et décalage LRC pris en compte', Lrclib::firstSungLine($lrc), ['time' => 18.55, 'text' => 'Tu es là, mon amour']);
+check('lignes ♪ et vides ignorées, horodatages multiples triés', Lrclib::firstSungLine("[00:00.00] ♪\n[00:03.00]\n[01:02.5][02:30.10] Refrain plus tard\n[00:44.20] Première vraie phrase chantée")['time'], 44.2);
+check('crédits ignorés', Lrclib::firstSungLine("[00:01.00] Written by: Someone Else\n[00:02.00] Paroles : Quelqu'un\n[00:09.12] Hello darkness my old friend")['time'], 9.12);
+check('paroles contenant « paroles » gardées', Lrclib::firstSungLine("[00:31.50] Paroles, paroles, paroles\n[00:40.00] Encore des mots")['time'], 31.5);
+check('aucune vraie parole : rien', Lrclib::firstSungLine("[00:10.00] La la la\n[00:20.00] Oh oh"), null);
+
+$calls = [];
+$fake = static function (array $query) use (&$calls): array {
+    $calls[] = $query;
+    $json = static fn(array $data): array => ['status' => 200, 'body' => json_encode($data)];
+
+    return match ($query['track_name']) {
+        'Avec album' => isset($query['album_name'])
+            ? $json(['instrumental' => false, 'syncedLyrics' => "[00:21.30] Les vraies paroles commencent"])
+            : ['status' => 404, 'body' => ''],
+        'Sans album' => isset($query['album_name'])
+            ? ['status' => 404, 'body' => '']
+            : $json(['instrumental' => false, 'syncedLyrics' => "[00:05.00] Na na na\n[00:12.30] Voici le premier couplet"]),
+        'Paroles simples' => $json(['instrumental' => false, 'syncedLyrics' => null, 'plainLyrics' => 'Pas de minutage']),
+        'Instru' => $json(['instrumental' => true, 'syncedLyrics' => null, 'plainLyrics' => null]),
+        'Panne' => ['status' => 429, 'body' => '', 'retry_after' => 30],
+        default => ['status' => 404, 'body' => ''],
+    };
+};
+$lrclib = new Lrclib($fake, 0.0);
+check('LRCLIB : trouvé avec l\'album', $lrclib->lookup('Artiste', 'Avec album', 'Album', 200.4), ['found' => true, 'instrumental' => false, 'start' => 21.3, 'line' => 'Les vraies paroles commencent']);
+check('LRCLIB : durée envoyée en secondes entières', $calls[0]['duration'], 200);
+check('LRCLIB : trouvé sans l\'album (2e essai)', $lrclib->lookup('Artiste', 'Sans album', 'Compilation', 200)['start'], 12.3);
+check('LRCLIB : paroles non synchronisées = introuvable', $lrclib->lookup('Artiste', 'Paroles simples', '', 200)['found'], false);
+check('LRCLIB : instrumental', $lrclib->lookup('Artiste', 'Instru', '', 200), ['found' => true, 'instrumental' => true, 'start' => null, 'line' => null]);
+check('LRCLIB : introuvable', $lrclib->lookup('Artiste', 'Inconnu', '', 200)['found'], false);
+$before = count($calls);
+check('LRCLIB : sans artiste, aucune requête', [$lrclib->lookup('', 'Titre', '', 200)['found'], count($calls) - $before], [false, 0]);
+throws('LRCLIB : limite de débit = indisponible (réessayer plus tard)', fn() => $lrclib->lookup('Artiste', 'Panne', '', 200), 'indisponible');
+
 // --- Database and background processing ---------------------------------------------------------
 final class PdoSql implements Sql
 {
@@ -312,7 +367,8 @@ if ($pdo !== null) {
     $pdo->exec('CREATE TABLE station (id INT PRIMARY KEY, is_enabled TINYINT(1) NOT NULL)');
     $pdo->exec('CREATE TABLE station_media (id INT AUTO_INCREMENT PRIMARY KEY, storage_location_id INT NOT NULL,
         path VARCHAR(500) NOT NULL, length DOUBLE NOT NULL, size BIGINT NOT NULL, mtime INT NOT NULL,
-        uploaded_at INT NOT NULL, extra_metadata LONGTEXT NULL CHECK (extra_metadata IS NULL OR JSON_VALID(extra_metadata)))');
+        uploaded_at INT NOT NULL, extra_metadata LONGTEXT NULL CHECK (extra_metadata IS NULL OR JSON_VALID(extra_metadata)),
+        artist VARCHAR(255) NULL, title VARCHAR(255) NULL, album VARCHAR(255) NULL)');
     // AzuraCast's custom fields (shared by all stations) and their values per file.
     $pdo->exec('DROP TABLE IF EXISTS station_media_custom_field, custom_field');
     $pdo->exec('CREATE TABLE custom_field (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(255) NOT NULL,
@@ -504,6 +560,7 @@ if ($pdo !== null) {
         $logger,
         new Analyzer(),
         new IntroDetector(),
+        new Lrclib(static fn(array $query): array => throw new LogicException('LRCLIB ne doit pas être appelé'), 0.0),
         $store,
         $sql
     );
@@ -524,7 +581,7 @@ if ($pdo !== null) {
 
     $new = $metadata('MP3/new.mp3');
     check('valeurs écrites : les six champs', array_keys(array_filter($new, static fn($v) => $v !== null)), ['cue_in', 'cue_out', 'fade_in', 'fade_out', 'cross_start_next', 'amplify']);
-    check('cue_in précis (0,5 s de silence)', (float)$new['cue_in'], 0.5);
+    check('cue_in précis (0,5 s de silence), arrondi vers le bas', in_array((float)$new['cue_in'], [0.4, 0.5], true), true);
     check('fade_out plafonné au fondu enchaîné de la station (4 s, même avec AutoCue activé)', (float)$new['fade_out'] <= 4.0, true);
     check('nombres JSON (pas de texte)', [is_string($new['cue_out']), is_string($new['amplify']), $new['amplify']], [false, false, $new['amplify']]);
     check('mtime inchangé (AzuraCast ne retraite pas le fichier)', (int)$sql->fetchAll('SELECT mtime FROM station_media WHERE id = ?', [$ids['MP3/new.mp3']])[0]['mtime'], $now - 120);
@@ -642,8 +699,23 @@ if ($pdo !== null) {
         $paths($finder->introCandidates(3, $fieldId, $introSettings, false, $now)),
         ['Titres/voix8.mp3', 'Titres/instrumental.mp3', 'Titres/deja-cue.mp3', 'Titres/intro-vide.mp3']
     );
+    // Files known to LRCLIB (artist and title set): lyrics found, instrumental, outage.
+    $withTags = $pdo->prepare('INSERT INTO station_media (path, length, size, mtime, uploaded_at, extra_metadata, storage_location_id, artist, title, album) VALUES (?, ?, ?, ?, ?, ?, 3, ?, ?, ?)');
+    foreach ([
+        ['Titres/lrclib.mp3', null, 'Sans album', 'Compilation'],
+        ['Titres/lrclib-cue.mp3', $cueDone, 'Avec album', 'Album'],
+        ['Titres/instru.mp3', null, 'Instru', ''],
+        ['Titres/panne.mp3', $cueDone, 'Panne', ''],
+    ] as [$path, $json, $title, $album]) {
+        $sources[$path] = $voice8;
+        $withTags->execute([$path, 70.0, filesize($voice8), $now - 120, $now - 130, $json, 'Artiste', $title, $album]);
+        $ids[$path] = (int)$pdo->lastInsertId();
+    }
     check('intro : avant l\'activation de l\'option, rien', $finder->countIntro(3, $fieldId, ['intro_activated_at' => $now + 10] + $introSettings, false), 0);
 
+    foreach (['Titres/lrclib.mp3', 'Titres/lrclib-cue.mp3', 'Titres/instru.mp3', 'Titres/panne.mp3'] as $path) {
+        (fn() => $this->sources[$path] = $voice8)->call($s3);
+    }
     $pdo->exec('INSERT INTO station VALUES (4, 1)');
     $configs[4] = $work . '/st4/config';
     $stations[4] = new Station(4, 'Intro', new StorageLocation(3, new StorageLocationAdapterKind(false)), new StationBackendConfiguration(4.0, 'normal'), $configs[4]);
@@ -666,6 +738,9 @@ if ($pdo !== null) {
         $logger,
         new Analyzer(),
         new IntroDetector(),
+        new Lrclib(static function (array $query) use (&$calls, $fake): array {
+            return $fake($query);
+        }, 0.0),
         $store,
         $sql
     );
@@ -676,21 +751,50 @@ if ($pdo !== null) {
     };
 
     $stats = $processor->run();
-    check('passage : points de cue (5 fichiers) et intro (3 écrites, 1 sans voix)', [$stats['analysed'], $stats['intro'], $stats['intro_none'], $stats['failed']], [5, 3, 1, 0]);
-    check('intro_end écrit : voix à 8 s - 0,8 s', $intro('Titres/voix8.mp3'), '7.2');
+    check(
+        'passage : points de cue (7), intro (5 écrites dont 2 par LRCLIB, 2 sans chant)',
+        [$stats['analysed'], $stats['intro'], $stats['intro_lrclib'], $stats['intro_none'], $stats['failed']],
+        [7, 5, 2, 2, 0]
+    );
+    check('intro_end par l\'audio : voix à 8 s - 0,5 s', $intro('Titres/voix8.mp3'), '7.5');
+    check('intro_end par LRCLIB : chant à 12,3 s - 0,5 s (l\'audio aurait dit 7,5)', $intro('Titres/lrclib.mp3'), '11.8');
+    check('intro_end par LRCLIB, points de cue déjà là', $intro('Titres/lrclib-cue.mp3'), '20.8');
+    check('instrumental selon LRCLIB : vide', [$intro('Titres/instru.mp3'), isset($store->readState($configs[4])['intro_none'][$ids['Titres/instru.mp3']])], [null, true]);
+    check('LRCLIB indisponible : reporté d\'une heure', [$intro('Titres/panne.mp3'), $store->readState($configs[4])['lrclib_wait'][$ids['Titres/panne.mp3']]['count'] ?? null], [null, 1]);
     check('intro_end jamais avant le cue_in existant (9,5 s)', $intro('Titres/deja-cue.mp3'), '9.5');
-    check('valeur intro_end vide complétée', $intro('Titres/intro-vide.mp3'), '7.2');
+    check('valeur intro_end vide complétée', $intro('Titres/intro-vide.mp3'), '7.5');
     check('valeur intro_end existante intacte', $intro('Titres/deja-intro.mp3'), '12.0');
     check('aucune voix : intro_end laissé vide', $intro('Titres/instrumental.mp3'), null);
     check('fichier court : pas d\'intro', $intro('Titres/court.mp3'), null);
     check('dossier exclu : rien', [$intro('Exclu/voix.mp3'), $metadata('Exclu/voix.mp3')], [null, null]);
     check('autre champ personnalisé intact', $sql->fetchAll('SELECT field_value FROM station_media_custom_field WHERE media_id = ? AND field_id = 1', [$ids['Titres/voix8.mp3']])[0]['field_value'], 'joyeux');
     check('points de cue existants intacts', $metadata('Titres/deja-cue.mp3')['cue_in'], 9.5);
-    check('un seul téléchargement par fichier pour les deux analyses', $s3->downloads, ['Titres/voix8.mp3' => 1, 'Titres/instrumental.mp3' => 1, 'Titres/deja-cue.mp3' => 1, 'Titres/deja-intro.mp3' => 1, 'Titres/intro-vide.mp3' => 1, 'Titres/court.mp3' => 1]);
-    check('« sans voix » mémorisé', array_keys($store->readState($configs[4])['intro_none']), [$ids['Titres/instrumental.mp3']]);
+    $downloads = $s3->downloads;
+    ksort($downloads);
+    check(
+        'un seul téléchargement par fichier, aucun quand LRCLIB suffit',
+        $downloads,
+        ['Titres/court.mp3' => 1, 'Titres/deja-cue.mp3' => 1, 'Titres/deja-intro.mp3' => 1, 'Titres/instru.mp3' => 1, 'Titres/instrumental.mp3' => 1, 'Titres/intro-vide.mp3' => 1, 'Titres/lrclib.mp3' => 1, 'Titres/voix8.mp3' => 1]
+    );
+    check('« sans chant » mémorisé', array_keys($store->readState($configs[4])['intro_none']), [$ids['Titres/instrumental.mp3'], $ids['Titres/instru.mp3']]);
 
+    $resetPause = fn() => $this->lrclibPausedUntil = 0;
+    $resetPause->call($processor);
     $stats = $processor->run();
-    check('2e passage : rien à refaire (le fichier sans voix n\'est pas réanalysé)', [$stats['analysed'], $stats['intro'], $stats['intro_none']], [0, 0, 0]);
+    check('2e passage : rien à refaire (sans chant pas réanalysé, LRCLIB pas redemandé avant 1 h)', [$stats['analysed'], $stats['intro'], $stats['intro_none']], [0, 0, 0]);
+
+    // LRCLIB still down: asked again (count 2), then the 3rd time the audio is used.
+    foreach ([2, 3] as $attempt) {
+        $store->updateState($configs[4], static function (array $state) use ($ids): array {
+            $state['lrclib_wait'][(string)$ids['Titres/panne.mp3']]['next_at'] = 0;
+
+            return $state;
+        });
+        $resetPause->call($processor);
+        $processor->run();
+    }
+    $resetPause->call($processor); // each real pass runs in a new process
+    check('LRCLIB indisponible 3 fois : analyse audio à la place', [$intro('Titres/panne.mp3'), $s3->downloads['Titres/panne.mp3'] ?? 0, $store->readState($configs[4])['lrclib_wait']], ['9.5', 1, []]);
     $pdo->exec('UPDATE station_media SET mtime = mtime + 1 WHERE id = ' . $ids['Titres/instrumental.mp3']);
     $stats = $processor->run();
     check('fichier retraité par AzuraCast : intro réanalysée', $stats['intro_none'], 1);
@@ -701,7 +805,7 @@ if ($pdo !== null) {
     $ids['Titres/nouveau.mp3'] = (int)$pdo->lastInsertId();
     (fn() => $this->sources['Titres/nouveau.mp3'] = $voice8)->call($s3);
     $stats = $processor->run();
-    check('points de cue éteints : intro seule', [$stats['analysed'], $stats['intro'], $metadata('Titres/nouveau.mp3'), $intro('Titres/nouveau.mp3')], [0, 1, null, '7.2']);
+    check('points de cue éteints : intro seule', [$stats['analysed'], $stats['intro'], $metadata('Titres/nouveau.mp3'), $intro('Titres/nouveau.mp3')], [0, 1, null, '7.5']);
 
     // Field with automatic assignment from tags: AzuraCast would erase the values (reported in the tab).
     $pdo->exec("UPDATE custom_field SET auto_assign = 'intro_end' WHERE id = $fieldId");

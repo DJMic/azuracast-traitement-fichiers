@@ -9,11 +9,11 @@ Plugin AzuraCast qui calcule **une seule fois**, pour chaque nouveau fichier :
   - `fade_out`
   - `cross_start_next`
   - `amplify` : le gain en dB, avec un chiffre après la virgule, pour une sonie de **−14 LUFS** ;
-- la **fin de son intro** (le moment où la voix commence), enregistrée dans le champ personnalisé **`intro_end`**. Cette fonction s'active séparément.
+- la **fin de son intro** (le moment où l'interprète commence à chanter), enregistrée dans le champ personnalisé **`intro_end`**. Cette fonction s'active séparément.
 
 Le calcul des points de cue reprend celui de l'AutoCue interne de Liquidsoap (celui qu'utilise AzuraCast). La différence : l'AutoCue d'AzuraCast ne garde ses résultats que 7 jours et refait le calcul pendant la diffusion, au moment où Liquidsoap prépare le titre suivant. Avec ce plugin, chaque fichier est analysé une fois, en arrière-plan, juste après son ajout. On peut ensuite désactiver l'AutoCue d'AzuraCast.
 
-La détection de l'intro reprend la méthode de MCast (une version modifiée d'AzuraCast), appliquée depuis le début du fichier.
+La fin de l'intro vient d'abord des **paroles synchronisées de LRCLIB** (base de paroles gratuite et ouverte). Si le titre n'y est pas, une **analyse du son** inspirée de MCast (une version modifiée d'AzuraCast) prend le relais.
 
 Le plugin ajoute l'onglet **« Traitement Fichiers »** dans les **Paramètres de la station**, entre « AutoDJ » et « HLS ».
 
@@ -86,17 +86,34 @@ Valeurs fixes :
 
 ## La fin de l'intro (`intro_end`)
 
-À activer avec l'interrupteur « Détecter la fin de l'intro » de l'onglet.
+À activer avec l'interrupteur « Détecter la fin de l'intro » de l'onglet. `intro_end` indique **le moment où l'interprète commence à chanter**, moins une **marge** (0,5 s par défaut, réglable), arrondi au dixième vers le bas, jamais avant le cue_in.
 
-- **Le champ personnalisé `intro_end`** doit exister (Administration › Champs personnalisés, nom court `intro_end`). S'il manque, l'onglet le signale et, pour un administrateur, propose un bouton pour le créer. Le champ est commun à toutes les stations. AzuraCast affiche sa valeur dans « Modifier le morceau » et l'envoie à Liquidsoap avec chaque titre (`intro_end="14.7"`).
-- **Ne réglez pas d'attribution automatique** sur ce champ : AzuraCast effacerait alors sa valeur et la relirait dans les tags chaque fois qu'il retraite le fichier. L'onglet le signale.
-- **Le calcul** : FFmpeg analyse les 45 premières secondes **du fichier** (pas depuis le cue_in), dans la bande des fréquences de la voix (280–3 400 Hz), par tranches de 0,25 s. Pour chaque tranche, il mesure l'énergie du centre du mixage (où se trouve presque toujours la voix principale), celle des côtés, et le taux de passages par zéro. Un score de « voix probable » est comparé à un seuil tiré du morceau lui-même, et la voix commence à la première suite d'une seconde au-dessus de ce seuil. C'est la méthode de MCast ; ses résultats sont identiques sur nos fichiers de test.
-- **La valeur écrite** : début de la voix − la **marge** (0,8 s par défaut, réglable), arrondi au dixième vers le bas, jamais avant le cue_in. Si le chant commence tout de suite, `intro_end` vaut le cue_in.
-- **Aucune voix trouvée** (titre instrumental, intro de plus de 45 s) : le champ reste vide, et le fichier n'est pas réanalysé, sauf si AzuraCast le retraite.
-- **Fichiers ignorés** : moins de 60 s (jingles, virgules), plus de 8 minutes, répertoires exclus.
-- **C'est une estimation.** Un instrument soliste placé au centre (saxophone, guitare, synthé) peut passer pour une voix, et une intro instrumentale très régulière peut être prise pour un chant dès le début. Vérifiez sur quelques titres avec `traitement-fichiers:analyser` avant d'activer l'option.
+**Le champ personnalisé `intro_end`** doit exister (Administration › Champs personnalisés, nom court `intro_end`). S'il manque, l'onglet le signale et, pour un administrateur, propose un bouton pour le créer. Le champ est commun à toutes les stations. AzuraCast affiche sa valeur dans « Modifier le morceau » et l'envoie à Liquidsoap avec chaque titre (`intro_end="14.7"`). **Ne réglez pas d'attribution automatique** sur ce champ : AzuraCast effacerait sa valeur et la relirait dans les tags chaque fois qu'il retraite le fichier. L'onglet le signale.
 
-Quand un fichier a besoin des deux analyses, il n'est téléchargé qu'une fois (stockage S3). Les deux interrupteurs sont indépendants : on peut n'activer que l'un des deux.
+### 1. Les paroles synchronisées de LRCLIB (en premier)
+
+[LRCLIB](https://lrclib.net) est une base de paroles **gratuite et ouverte**, utilisée sans clé ni inscription. Le plugin peut s'en passer (interrupteur dans l'onglet).
+
+- **Ce qui est envoyé** : l'artiste, le titre, l'album et la durée du fichier, rien d'autre. LRCLIB ne renvoie les paroles que si leur durée correspond au fichier **à 2 secondes près** : les horodatages correspondent donc à la même version du morceau. Si le titre n'est pas trouvé avec l'album, il est cherché sans (compilations, rééditions…).
+- **Le début du chant** est l'horodatage de la **première ligne de vraies paroles** (au moins deux vrais mots). Les vocalises (« la la la », « na na na », « oh oh », « yeah », « mmm », « ooooh »…), les chœurs entre parenthèses, les lignes vides ou « ♪ », le titre placé à 0:00 et les crédits (« Paroles : … », « Written by … ») sont ignorés. Le décalage `[offset:]` des fichiers LRC est appliqué.
+- **Titre marqué instrumental** dans LRCLIB : `intro_end` reste vide.
+- **Paroles sans minutage, ou titre introuvable** : l'analyse du son prend le relais.
+- **LRCLIB indisponible** (réseau, limite de débit) : le fichier est redemandé une heure plus tard, trois fois au plus, puis l'analyse du son prend le relais.
+- **Débit** : une requête à la fois, au plus une quarantaine par minute (la limite de LRCLIB pour un client anonyme est d'environ 45).
+- **Pas de téléchargement** : si un fichier a déjà ses points de cue et que LRCLIB donne la réponse, le fichier n'est même pas téléchargé.
+
+La précision dépend des contributeurs de LRCLIB : elle est en général de quelques dixièmes de seconde.
+
+### 2. L'analyse du son (si LRCLIB ne trouve pas le titre)
+
+- FFmpeg analyse les **75 premières secondes du fichier** (pas depuis le cue_in), dans la bande des fréquences de la voix (280–3 400 Hz), par tranches de 0,25 s : énergie du centre du mixage (où se trouve presque toujours la voix principale), énergie des côtés, taux de passages par zéro. Un score de « voix probable » est comparé à un seuil tiré du morceau lui-même (méthode de MCast).
+- **Le chant commence là où la voix est présente presque sans interruption pendant 5 secondes** (70 % des tranches au-dessus du seuil). Les apparitions brèves (un cri, un mot isolé, un instrument au centre pendant un instant) sont ignorées. MCast, lui, se contente d'une seconde.
+- **Aucune voix continue trouvée** : `intro_end` reste vide, et le fichier n'est pas réanalysé, sauf si AzuraCast le retraite.
+- **C'est une estimation.** Des « la la la » chantés longtemps, ou un instrument soliste placé au centre, peuvent passer pour le chant. Une intro instrumentale très régulière peut être prise pour un chant dès le début.
+
+**Fichiers ignorés** par les deux méthodes : moins de 60 s (jingles, virgules), plus de 8 minutes, répertoires exclus. Une valeur déjà présente n'est jamais remplacée.
+
+Avant d'activer l'option, comparez les deux méthodes sur quelques titres avec `traitement-fichiers:analyser` : la commande affiche le résultat de LRCLIB et celui de l'analyse du son côte à côte.
 
 ## Le calcul des points de cue
 
@@ -127,7 +144,7 @@ Différences voulues avec Liquidsoap :
 - **Écriture.** Les valeurs ne sont écrites que si le fichier n'a pas été retraité par AzuraCast pendant l'analyse et si ses valeurs sont toujours vides. La date de traitement d'AzuraCast (`mtime`) n'est pas modifiée, donc AzuraCast ne relit pas le fichier.
 - **Échecs.** Un fichier illisible ou silencieux est retenté 24 h plus tard, trois fois au plus. Il est retenté tout de suite si AzuraCast le retraite. Les erreurs sont écrites dans le journal d'AzuraCast (Administration › Journaux du système).
 - **Stations qui partagent leurs médias.** Les réglages de la station de plus petit identifiant (parmi celles où le plugin est activé) s'appliquent. L'onglet des autres stations le signale.
-- **Fichiers du plugin**, dans le dossier de configuration de chaque station (`/var/azuracast/stations/<station>/config/`) : `traitement-fichiers.json` (les réglages) et `traitement-fichiers-etat.json` (les échecs, les fichiers sans voix trouvée et l'analyse des fichiers existants). Ils ne sont touchés ni par les mises à jour d'AzuraCast ni par celles du plugin.
+- **Fichiers du plugin**, dans le dossier de configuration de chaque station (`/var/azuracast/stations/<station>/config/`) : `traitement-fichiers.json` (les réglages) et `traitement-fichiers-etat.json` (les échecs, les fichiers sans chant trouvé, les demandes LRCLIB à refaire et l'analyse des fichiers existants). Ils ne sont touchés ni par les mises à jour d'AzuraCast ni par celles du plugin.
 
 ## Désactiver l'AutoCue d'AzuraCast
 
@@ -142,7 +159,8 @@ Une fois vos fichiers traités, désactivez **Activer AutoCue** (onglet AutoDJ),
 ```bash
 cd /var/azuracast
 
-# Analyser un fichier et afficher ses points de cue et son intro_end, sans rien enregistrer (ID ou chemin du fichier)
+# Analyser un fichier et afficher ses points de cue et son intro_end (LRCLIB et analyse du son côte à côte),
+# sans rien enregistrer (ID ou chemin du fichier)
 docker compose exec web azuracast_cli traitement-fichiers:analyser 3 "MP3/Artiste - Titre.mp3"
 # … et les enregistrer là où les valeurs du fichier sont vides
 docker compose exec web azuracast_cli traitement-fichiers:analyser 3 6913 --enregistrer
