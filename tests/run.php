@@ -752,15 +752,15 @@ if ($pdo !== null) {
 
     $stats = $processor->run();
     check(
-        'passage : points de cue (7), intro (5 écrites dont 2 par LRCLIB, 2 sans chant)',
+        'passage : points de cue (7), intro (6 écrites dont 2 par LRCLIB, 2 sans chant)',
         [$stats['analysed'], $stats['intro'], $stats['intro_lrclib'], $stats['intro_none'], $stats['failed']],
-        [7, 5, 2, 2, 0]
+        [7, 6, 2, 2, 0]
     );
     check('intro_end par l\'audio : voix à 8 s - 0,5 s', $intro('Titres/voix8.mp3'), '7.5');
     check('intro_end par LRCLIB : chant à 12,3 s - 0,5 s (l\'audio aurait dit 7,5)', $intro('Titres/lrclib.mp3'), '11.8');
     check('intro_end par LRCLIB, points de cue déjà là', $intro('Titres/lrclib-cue.mp3'), '20.8');
     check('instrumental selon LRCLIB : vide', [$intro('Titres/instru.mp3'), isset($store->readState($configs[4])['intro_none'][$ids['Titres/instru.mp3']])], [null, true]);
-    check('LRCLIB indisponible : reporté d\'une heure', [$intro('Titres/panne.mp3'), $store->readState($configs[4])['lrclib_wait'][$ids['Titres/panne.mp3']]['count'] ?? null], [null, 1]);
+    check('LRCLIB ne répond pas : analyse du son tout de suite (une seule tentative)', $intro('Titres/panne.mp3'), '9.5');
     check('intro_end jamais avant le cue_in existant (9,5 s)', $intro('Titres/deja-cue.mp3'), '9.5');
     check('valeur intro_end vide complétée', $intro('Titres/intro-vide.mp3'), '7.5');
     check('valeur intro_end existante intacte', $intro('Titres/deja-intro.mp3'), '12.0');
@@ -774,27 +774,15 @@ if ($pdo !== null) {
     check(
         'un seul téléchargement par fichier, aucun quand LRCLIB suffit',
         $downloads,
-        ['Titres/court.mp3' => 1, 'Titres/deja-cue.mp3' => 1, 'Titres/deja-intro.mp3' => 1, 'Titres/instru.mp3' => 1, 'Titres/instrumental.mp3' => 1, 'Titres/intro-vide.mp3' => 1, 'Titres/lrclib.mp3' => 1, 'Titres/voix8.mp3' => 1]
+        ['Titres/court.mp3' => 1, 'Titres/deja-cue.mp3' => 1, 'Titres/deja-intro.mp3' => 1, 'Titres/instru.mp3' => 1, 'Titres/instrumental.mp3' => 1, 'Titres/intro-vide.mp3' => 1, 'Titres/lrclib.mp3' => 1, 'Titres/panne.mp3' => 1, 'Titres/voix8.mp3' => 1]
     );
     check('« sans chant » mémorisé', array_keys($store->readState($configs[4])['intro_none']), [$ids['Titres/instrumental.mp3'], $ids['Titres/instru.mp3']]);
 
     $resetPause = fn() => $this->lrclibPausedUntil = 0;
-    $resetPause->call($processor);
-    $stats = $processor->run();
-    check('2e passage : rien à refaire (sans chant pas réanalysé, LRCLIB pas redemandé avant 1 h)', [$stats['analysed'], $stats['intro'], $stats['intro_none']], [0, 0, 0]);
-
-    // LRCLIB still down: asked again (count 2), then the 3rd time the audio is used.
-    foreach ([2, 3] as $attempt) {
-        $store->updateState($configs[4], static function (array $state) use ($ids): array {
-            $state['lrclib_wait'][(string)$ids['Titres/panne.mp3']]['next_at'] = 0;
-
-            return $state;
-        });
-        $resetPause->call($processor);
-        $processor->run();
-    }
     $resetPause->call($processor); // each real pass runs in a new process
-    check('LRCLIB indisponible 3 fois : analyse audio à la place', [$intro('Titres/panne.mp3'), $s3->downloads['Titres/panne.mp3'] ?? 0, $store->readState($configs[4])['lrclib_wait']], ['9.5', 1, []]);
+    $calls = [];
+    $stats = $processor->run();
+    check('2e passage : rien à refaire, LRCLIB pas redemandé', [$stats['analysed'], $stats['intro'], $stats['intro_none'], count($calls)], [0, 0, 0, 0]);
     $pdo->exec('UPDATE station_media SET mtime = mtime + 1 WHERE id = ' . $ids['Titres/instrumental.mp3']);
     $stats = $processor->run();
     check('fichier retraité par AzuraCast : intro réanalysée', $stats['intro_none'], 1);

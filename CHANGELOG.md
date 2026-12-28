@@ -1,5 +1,9 @@
 # Changements
 
+## 1.5.1
+
+- **Une seule tentative vers LRCLIB** : s'il ne répond pas, l'analyse du son prend le relais tout de suite (au lieu de trois nouveaux essais espacés d'une heure). Après un refus, LRCLIB n'est plus interrogé jusqu'à la fin du passage en cours, pour respecter sa limite de débit.
+
 ## 1.5.0
 
 - **Fin de l'intro d'après les paroles synchronisées de LRCLIB** (base gratuite et ouverte, sans clé) : début du chant = première ligne de vraies paroles, les vocalises (« la la la », « oh oh », « yeah »…), chœurs entre parenthèses, crédits et titre à 0:00 étant ignorés. Paroles retenues seulement si leur durée correspond au fichier à 2 s près. Titre instrumental : champ laissé vide. LRCLIB indisponible : nouvel essai une heure plus tard, trois fois au plus. Interrupteur dans l'onglet (activé par défaut). Seuls l'artiste, le titre, l'album et la durée sont envoyés.

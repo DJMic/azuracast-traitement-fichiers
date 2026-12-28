@@ -98,7 +98,7 @@ Valeurs fixes :
 - **Le début du chant** est l'horodatage de la **première ligne de vraies paroles** (au moins deux vrais mots). Les vocalises (« la la la », « na na na », « oh oh », « yeah », « mmm », « ooooh »…), les chœurs entre parenthèses, les lignes vides ou « ♪ », le titre placé à 0:00 et les crédits (« Paroles : … », « Written by … ») sont ignorés. Le décalage `[offset:]` des fichiers LRC est appliqué.
 - **Titre marqué instrumental** dans LRCLIB : `intro_end` reste vide.
 - **Paroles sans minutage, ou titre introuvable** : l'analyse du son prend le relais.
-- **LRCLIB indisponible** (réseau, limite de débit) : le fichier est redemandé une heure plus tard, trois fois au plus, puis l'analyse du son prend le relais.
+- **Une seule tentative** : si LRCLIB ne répond pas (réseau, limite de débit, panne), l'analyse du son prend le relais tout de suite, et LRCLIB n'est plus interrogé jusqu'à la fin du passage en cours.
 - **Débit** : une requête à la fois, au plus une quarantaine par minute (la limite de LRCLIB pour un client anonyme est d'environ 45).
 - **Pas de téléchargement** : si un fichier a déjà ses points de cue et que LRCLIB donne la réponse, le fichier n'est même pas téléchargé.
 
@@ -144,7 +144,7 @@ Différences voulues avec Liquidsoap :
 - **Écriture.** Les valeurs ne sont écrites que si le fichier n'a pas été retraité par AzuraCast pendant l'analyse et si ses valeurs sont toujours vides. La date de traitement d'AzuraCast (`mtime`) n'est pas modifiée, donc AzuraCast ne relit pas le fichier.
 - **Échecs.** Un fichier illisible ou silencieux est retenté 24 h plus tard, trois fois au plus. Il est retenté tout de suite si AzuraCast le retraite. Les erreurs sont écrites dans le journal d'AzuraCast (Administration › Journaux du système).
 - **Stations qui partagent leurs médias.** Les réglages de la station de plus petit identifiant (parmi celles où le plugin est activé) s'appliquent. L'onglet des autres stations le signale.
-- **Fichiers du plugin**, dans le dossier de configuration de chaque station (`/var/azuracast/stations/<station>/config/`) : `traitement-fichiers.json` (les réglages) et `traitement-fichiers-etat.json` (les échecs, les fichiers sans chant trouvé, les demandes LRCLIB à refaire et l'analyse des fichiers existants). Ils ne sont touchés ni par les mises à jour d'AzuraCast ni par celles du plugin.
+- **Fichiers du plugin**, dans le dossier de configuration de chaque station (`/var/azuracast/stations/<station>/config/`) : `traitement-fichiers.json` (les réglages) et `traitement-fichiers-etat.json` (les échecs, les fichiers sans chant trouvé et l'analyse des fichiers existants). Ils ne sont touchés ni par les mises à jour d'AzuraCast ni par celles du plugin.
 
 ## Désactiver l'AutoCue d'AzuraCast
 
