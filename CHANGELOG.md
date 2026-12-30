@@ -1,5 +1,14 @@
 # Changements
 
+## 1.6.0
+
+- **Fin de l'intro : LRCLIB uniquement.** L'analyse du son est retirée : sur de vrais titres, elle se trompait jusqu'à 40 s (par exemple 42 s au lieu de 7,5 s). Un titre introuvable dans LRCLIB, sans paroles synchronisées, instrumental ou sans artiste/titre garde un `intro_end` vide.
+- « Analyser ces fichiers » redemande à LRCLIB les titres qu'il ne connaissait pas.
+- LRCLIB ne répond pas : le fichier est redemandé au passage suivant.
+- La recherche de l'intro ne télécharge plus aucun fichier.
+- L'interrupteur « Chercher d'abord dans LRCLIB » disparaît (LRCLIB est la seule méthode).
+- La piste de l'isolement de la voix (mesures, coûts, prototype) est documentée dans `docs/isolement-de-la-voix.md`.
+
 ## 1.5.1
 
 - **Une seule tentative vers LRCLIB** : s'il ne répond pas, l'analyse du son prend le relais tout de suite (au lieu de trois nouveaux essais espacés d'une heure). Après un refus, LRCLIB n'est plus interrogé jusqu'à la fin du passage en cours, pour respecter sa limite de débit.

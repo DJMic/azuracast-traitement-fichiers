@@ -8,7 +8,7 @@ use App\Container\EntityManagerAwareTrait;
 use App\Entity\Station;
 use App\Entity\StationMedia;
 use Plugin\AzuracastTraitementFichiers\Service\Analyzer;
-use Plugin\AzuracastTraitementFichiers\Service\IntroDetector;
+use Plugin\AzuracastTraitementFichiers\Service\Intro;
 use Plugin\AzuracastTraitementFichiers\Service\Lrclib;
 use Plugin\AzuracastTraitementFichiers\Service\MediaFinder;
 use Plugin\AzuracastTraitementFichiers\Service\Processor;
@@ -42,7 +42,6 @@ final class AnalyseCommand extends Command
 
     public function __construct(
         private readonly Analyzer $analyzer,
-        private readonly IntroDetector $introDetector,
         private readonly Lrclib $lrclib,
         private readonly Store $store,
         private readonly Processor $processor
@@ -97,13 +96,10 @@ final class AnalyseCommand extends Command
         }
 
         try {
-            [$result, $onset] = $this->processor->withFile(
+            $result = $this->processor->withFile(
                 $storageLocation,
                 $media->path,
-                fn(string $path): array => [
-                    $this->analyzer->analyse($path, $settings, $maxOverlap, $media->length),
-                    $media->length >= IntroDetector::MIN_DURATION ? $this->introDetector->detect($path) : false,
-                ]
+                fn(string $path): array => $this->analyzer->analyse($path, $settings, $maxOverlap, $media->length)
             );
         } catch (Throwable $e) {
             $io->error($e->getMessage());
@@ -117,38 +113,31 @@ final class AnalyseCommand extends Command
         $cueIn = $empty ? $result['values']['cue_in'] : $finder->cueIn((int)$media->id);
         $margin = (float)$settings['intro_margin'];
 
-        // LRCLIB first (as the background processing does), the audio otherwise. Both are shown.
-        $lyrics = null;
-        $lyricsText = 'non interrogé (fichier de moins de 60 s)';
-        if ($onset !== false) {
+        // End of the intro: LRCLIB's synchronized lyrics (as the background processing does).
+        $introEnd = null;
+        if ($media->length < Intro::MIN_DURATION) {
+            $lyricsText = 'non recherché (fichier de moins de 60 s)';
+        } else {
             try {
                 $lyrics = $this->lrclib->lookup((string)$media->artist, (string)$media->title, (string)$media->album, (float)$media->length);
+                if ($lyrics['found'] && !$lyrics['instrumental']) {
+                    $introEnd = Intro::end($lyrics['start'], $margin, $cueIn);
+                }
                 $lyricsText = match (true) {
-                    !$lyrics['found'] => 'titre introuvable (ou sans paroles synchronisées)',
-                    $lyrics['instrumental'] => 'titre instrumental : intro_end resterait vide',
+                    trim((string)$media->artist) === '' || trim((string)$media->title) === '' => 'vide : le fichier n\'a pas d\'artiste ou de titre',
+                    !$lyrics['found'] => 'vide : titre introuvable dans LRCLIB (ou sans paroles synchronisées)',
+                    $lyrics['instrumental'] => 'vide : titre instrumental selon LRCLIB',
                     default => sprintf(
-                        '%s (chant à %s s : « %s »)',
-                        IntroDetector::introEnd($lyrics['start'], $margin, $cueIn),
+                        '%s (chant à %s s, marge %s s : « %s »)',
+                        $introEnd,
                         $lyrics['start'],
+                        $margin,
                         mb_strimwidth((string)$lyrics['line'], 0, 60, '…')
                     ),
                 };
             } catch (Throwable $e) {
-                $lyricsText = 'indisponible : ' . $e->getMessage();
+                $lyricsText = 'LRCLIB ne répond pas : ' . $e->getMessage();
             }
-        }
-        $audioText = match (true) {
-            $onset === false => 'non analysé (fichier de moins de 60 s)',
-            $onset === null => sprintf('vide : aucune voix continue trouvée dans les %d premières secondes', (int)IntroDetector::ANALYSED_SECONDS),
-            default => sprintf('%s (voix à %s s)', IntroDetector::introEnd($onset, $margin, $cueIn), $onset),
-        };
-
-        if ($lyrics !== null && $lyrics['found'] && $settings['intro_lrclib']) {
-            $introEnd = $lyrics['instrumental'] ? null : IntroDetector::introEnd($lyrics['start'], $margin, $cueIn);
-            $used = 'LRCLIB';
-        } else {
-            $introEnd = is_float($onset) ? IntroDetector::introEnd($onset, $margin, $cueIn) : null;
-            $used = 'analyse audio';
         }
 
         $io->writeln(sprintf('Sonie intégrée : %.1f LUFS%s', $result['lufs'], $result['cross_found'] ? '' : ' (aucun point de fondu trouvé)'));
@@ -157,17 +146,8 @@ final class AnalyseCommand extends Command
             array_keys($result['values']),
             array_values($result['values'])
         );
-        $rows[] = [Settings::INTRO_FIELD . ' (LRCLIB)', $settings['intro_lrclib'] ? $lyricsText : 'LRCLIB désactivé dans l\'onglet'];
-        $rows[] = [Settings::INTRO_FIELD . ' (audio)', $audioText];
+        $rows[] = [Settings::INTRO_FIELD, $lyricsText];
         $io->table(['Champ', 'Valeur'], $rows);
-        if ($onset !== false) {
-            $io->writeln(sprintf(
-                'intro_end retenu : %s (%s, marge %s s).',
-                $introEnd === null ? 'vide' : $introEnd,
-                $used,
-                $margin
-            ));
-        }
 
         if (!$empty) {
             $io->writeln('Valeurs actuelles dans AzuraCast : ' . json_encode(array_filter($current, static fn($v) => $v !== null)));

@@ -9,7 +9,7 @@ use App\Enums\GlobalPermissions;
 use App\Http\Response;
 use App\Http\ServerRequest;
 use InvalidArgumentException;
-use Plugin\AzuracastTraitementFichiers\Service\IntroDetector;
+use Plugin\AzuracastTraitementFichiers\Service\Intro;
 use Plugin\AzuracastTraitementFichiers\Service\Plugin;
 use Plugin\AzuracastTraitementFichiers\Service\Processor;
 use Plugin\AzuracastTraitementFichiers\Service\Settings;
@@ -84,6 +84,10 @@ final class PanelController
             }
             $this->store->updateState($station->getRadioConfigDir(), static function (array $state) use ($start): array {
                 $state['backfill'] = $start;
+                if ($start) {
+                    // LRCLIB grows: the titles it did not know are asked again.
+                    $state['intro_none'] = [];
+                }
 
                 return $state;
             });
@@ -183,8 +187,7 @@ final class PanelController
             'field' => $field,
             'can_create_field' => $field === null && $this->canCreateField($request),
             'margin_limits' => Settings::INTRO_MARGIN_LIMITS,
-            'min_duration' => IntroDetector::MIN_DURATION,
-            'analysed_seconds' => IntroDetector::ANALYSED_SECONDS,
+            'min_duration' => Intro::MIN_DURATION,
             'pending' => $field !== null && $settings['enabled'] && $settings['intro_enabled'] && $settings['intro_activated_at'] > 0
                 ? $finder->countIntro($locationId, $field['id'], $settings, false, $skip)
                 : 0,

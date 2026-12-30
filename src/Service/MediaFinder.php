@@ -339,7 +339,7 @@ final class MediaFinder
             $where[] = self::emptyCondition();
         } else {
             $where[1] = 'sm.length >= ?';
-            $params[] = IntroDetector::MIN_DURATION;
+            $params[] = Intro::MIN_DURATION;
             $where[] = self::introEmptyCondition();
         }
         $params[] = Settings::MAX_DURATION;
