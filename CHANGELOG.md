@@ -1,5 +1,9 @@
 # Changements
 
+## 1.6.1
+
+- **Compatibilité avec AzuraCast et Liquidsoap 2.5.** Le plugin fonctionne sans changement. Seule la vérification de `bin/setup.sh --verifier` est corrigée : elle affichait à tort « AzuraCast ne semble plus donner la priorité aux points de cue personnalisés », parce qu'AzuraCast a déplacé ce code de `Annotations.php` vers `CuePoints.php`. Les deux emplacements sont maintenant reconnus.
+
 ## 1.6.0
 
 - **Fin de l'intro : LRCLIB uniquement.** L'analyse du son est retirée : sur de vrais titres, elle se trompait jusqu'à 40 s (par exemple 42 s au lieu de 7,5 s). Un titre introuvable dans LRCLIB, sans paroles synchronisées, instrumental ou sans artiste/titre garde un `intro_end` vide.

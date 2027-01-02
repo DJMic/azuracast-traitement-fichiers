@@ -63,15 +63,17 @@ check_compatibility() {
             warn "le champ de point de cue « $field » n'existe plus dans AzuraCast (StationMediaMetadata)."
     done
     # 2. Custom values sent to Liquidsoap before AzuraCast's own AutoCue values.
-    in_web grep -q "manualValues" "$src/Radio/AutoDJ/Annotations.php" ||
-        warn "AzuraCast ne semble plus donner la priorité aux points de cue personnalisés (Annotations.php)."
+    #    (Annotations.php before January 2027, CuePoints::getAnnotatedValues since then.)
+    { in_web grep -q "extra_metadata->toArray" "$src/Radio/AutoDJ/CuePoints.php" ||
+        in_web grep -q "manualValues" "$src/Radio/AutoDJ/Annotations.php"; } ||
+        warn "AzuraCast ne semble plus donner la priorité aux points de cue personnalisés (CuePoints.php)."
     in_web grep -q '"azuracast_autocue"' "$liq" ||
         warn "Liquidsoap ne semble plus lire les points de cue envoyés par AzuraCast (azuracast.liq)."
     # 3. Custom fields (for "intro_end"): their tables, and their values sent to Liquidsoap.
     in_web grep -q "station_media_custom_field" "$src/Entity/StationMediaCustomField.php" ||
         warn "la table des champs personnalisés a changé (StationMediaCustomField.php) : intro_end ne peut plus être écrit."
     in_web grep -q "customFieldRepo->getCustomFields" "$src/Radio/AutoDJ/Annotations.php" ||
-        warn "AzuraCast ne semble plus envoyer les champs personnalisés (intro_end) à Liquidsoap (Annotations.php)."
+        warn "AzuraCast ne semble plus envoyer les champs personnalisés (intro_end) à Liquidsoap (CuePoints.php)."
     # 4. Media processing: date of processing and the "media" queue.
     in_web grep -q 'media->mtime = time()' "$src/Media/MediaProcessor.php" ||
         warn "la date de traitement des fichiers (mtime) n'est plus mise à jour comme prévu (MediaProcessor.php)."
